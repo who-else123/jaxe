@@ -47,6 +47,29 @@ const MOST: u64 = 512 << 20;
 /// Our buffers are made in sizes of powers of two from this on.
 const LEAST: u64 = 4 << 20;
 
+/// The size of a new buffer for `total` bytes, or `None` if the one we
+/// have (`have` bytes) holds them.
+fn bounce_size(have: Option<u64>, total: u64) -> Option<u64> {
+    if have.is_some_and(|have| have >= total) {
+        return None;
+    }
+    Some(total.next_power_of_two().max(LEAST))
+}
+
+fn idle_slot(total: u64, capacities: impl Iterator<Item = u64>) -> Option<usize> {
+    let mut smallest_fit: Option<(usize, u64)> = None;
+    let mut largest: Option<(usize, u64)> = None;
+    for (index, cap) in capacities.enumerate() {
+        if cap >= total && smallest_fit.is_none_or(|(_, best)| cap < best) {
+            smallest_fit = Some((index, cap));
+        }
+        if largest.is_none_or(|(_, best)| cap > best) {
+            largest = Some((index, cap));
+        }
+    }
+    smallest_fit.or(largest).map(|(index, _)| index)
+}
+
 /// One submission's: a copy list and our buffer in the card's memory.
 pub(super) struct Slot {
     allocator: ID3D12CommandAllocator,
@@ -139,6 +162,7 @@ pub(super) unsafe fn send(
     ranges: &[Range<'_>],
     mut record: impl FnMut(usize, &ID3D12Resource, u64),
 ) -> Option<Slot> {
+    let began = std::time::Instant::now();
     let total: u64 = ranges.iter().map(|r| r.3.next_multiple_of(256)).sum();
     if total == 0 || total > MOST {
         STATS[3].fetch_add(1, Relaxed);
@@ -149,13 +173,21 @@ pub(super) unsafe fn send(
         STATS[3].fetch_add(1, Relaxed);
         return None;
     };
-    let Some(mut slot) = q.free.pop().or_else(|| make_slot(&host.device)) else {
+    let idle = idle_slot(total, q.free.iter().map(|slot| slot.bounce.as_ref().map_or(0, |b| b.1)));
+    let Some(mut slot) = idle
+        .map(|index| q.free.swap_remove(index))
+        .or_else(|| make_slot(&host.device))
+    else {
         STATS[3].fetch_add(1, Relaxed);
         return None;
     };
-    if slot.bounce.as_ref().is_none_or(|b| b.1 < total) {
-        let size = total.next_power_of_two().max(LEAST);
-        slot.bounce = None;
+    if let Some(size) = bounce_size(slot.bounce.as_ref().map(|b| b.1), total) {
+        // The slot's last submission has run, but a buffer let go goes
+        // through the bury lag like every other object of ours: the device
+        // losses of 2026-11-25 were memory freed too early.
+        if let Some((old, _)) = slot.bounce.take() {
+            super::retire_resource(old);
+        }
         let Some(made) = host.uav_buffer(size) else {
             q.free.push(slot);
             STATS[3].fetch_add(1, Relaxed);
@@ -172,9 +204,27 @@ pub(super) unsafe fn send(
             slot.allocator.Reset()?;
             slot.list.Reset(&slot.allocator, None)?;
             let mut at = 0u64;
-            for &(_, offset, cpu, bytes) in ranges {
-                slot.list.CopyBufferRegion(&bounce, at, cpu, offset, bytes);
+            let mut i = 0;
+            while i < ranges.len() {
+                let (_, offset, cpu, mut bytes) = ranges[i];
+                let start_at = at;
                 at += bytes.next_multiple_of(256);
+                // Coalesce immediately adjacent ranges on the same CPU buffer
+                // when the first range's length is already 256-byte aligned so
+                // `record()` offsets into `bounce` remain exact.
+                let cpu_raw = windows::core::Interface::as_raw(cpu);
+                while i + 1 < ranges.len()
+                    && bytes.is_multiple_of(256)
+                    && windows::core::Interface::as_raw(ranges[i + 1].2) == cpu_raw
+                    && ranges[i + 1].1 == offset + bytes
+                {
+                    i += 1;
+                    let next_bytes = ranges[i].3;
+                    bytes += next_bytes;
+                    at += next_bytes.next_multiple_of(256);
+                }
+                slot.list.CopyBufferRegion(&bounce, start_at, cpu, offset, bytes);
+                i += 1;
             }
             slot.list.Close()?;
             q.queue.ExecuteCommandLists(&[Some(windows::core::Interface::cast(&slot.list)?)]);
@@ -190,22 +240,36 @@ pub(super) unsafe fn send(
         STATS[3].fetch_add(1, Relaxed);
         return None;
     }
+    let fence = q.fence.clone();
+    let sent = q.sent;
+    // Release `QUEUE` before waiting/recording on the drawing queue so the
+    // landing thread's `give_back` does not contend with submission recording.
+    drop(guard);
     // SAFETY: a fence of ours that the copy queue signals.
-    if let Err(e) = unsafe { drawing.Wait(&q.fence, q.sent) } {
-        // The drawing queue cannot be made to wait: wait here, so that
-        // what follows still finds the bytes.
-        tracing::warn!(error = %e, "the drawing queue could not wait for the up queue: waited on the CPU");
-        // SAFETY: as above; a null event waits until the value is reached.
-        let _ = unsafe { q.fence.SetEventOnCompletion(q.sent, windows::Win32::Foundation::HANDLE::default()) };
+    {
+        let _p2_dw = crate::phase2_prof::span(crate::phase2_prof::t::CB_UPQ_DRAW_WAIT);
+        if let Err(e) = unsafe { drawing.Wait(&fence, sent) } {
+            // The drawing queue cannot be made to wait: wait here, so that
+            // what follows still finds the bytes.
+            tracing::warn!(error = %e, "the drawing queue could not wait for the up queue: waited on the CPU");
+            // SAFETY: as above; a null event waits until the value is reached.
+            let _ = unsafe { fence.SetEventOnCompletion(sent, windows::Win32::Foundation::HANDLE::default()) };
+        }
     }
     let mut at = 0u64;
+    let mut total_bytes = 0u64;
     for (i, r) in ranges.iter().enumerate() {
         record(i, &bounce, at);
+        total_bytes += r.3;
         at += r.3.next_multiple_of(256);
     }
     STATS[0].fetch_add(1, Relaxed);
-    STATS[1].fetch_add(ranges.iter().map(|r| r.3).sum::<u64>(), Relaxed);
+    STATS[1].fetch_add(total_bytes, Relaxed);
     STATS[2].fetch_add(ranges.len() as u64, Relaxed);
+    crate::port_cbv::TRACE_UPQ[0].fetch_add(1, Relaxed);
+    crate::port_cbv::TRACE_UPQ[1].fetch_add(total_bytes, Relaxed);
+    crate::port_cbv::TRACE_UPQ[2].fetch_add(ranges.len() as u64, Relaxed);
+    crate::port_cbv::TRACE_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     Some(slot)
 }
 
@@ -226,5 +290,20 @@ pub(super) fn line(frames: f64) {
              {copies:.0} ranges, {:.1} MB; {before:.1} submissions sent up on the drawing queue (too big, or nothing to send with)",
             bytes / 1048576.0
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_buffer_is_made_only_when_the_one_we_have_is_too_small() {
+        assert_eq!(bounce_size(None, 1), Some(LEAST));
+        assert_eq!(bounce_size(Some(LEAST), LEAST), None);
+        assert_eq!(bounce_size(Some(LEAST), LEAST + 256), Some(2 * LEAST));
+        assert_eq!(bounce_size(Some(64 << 20), 5 << 20), None);
+        assert_eq!(bounce_size(None, (5 << 20) + 1), Some(8 << 20));
+        assert_eq!(bounce_size(None, MOST), Some(MOST));
     }
 }

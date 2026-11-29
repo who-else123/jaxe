@@ -551,65 +551,8 @@ impl Shader {
         self.annotate(block, h, props.0, props.1)
     }
 
-    /// A descriptor heap handle for buffer `getDimensions` queries (`sampler = false`).
-    ///
-    /// AMD's DXIL compiler (`amdxc64.dll+0x861b9f`) dereferences `0x8` (`0xc0000005`)
-    /// when a uniform-indexed `createHandleFromHeap` handle is shared in the same
-    /// basic block by `dx.op.getDimensions` followed by a buffer load/store/atomic,
-    /// where the heap index is a computed uniform expression (including `UMin` clamp).
-    /// Passing a uniform index through `dx.op.waveReadLaneFirst.i32` (after the
-    /// `VIEW_LIMIT` `UMin` clamp) prevents the crash while keeping dead `getDimensions`
-    /// elimination intact when left uncached by callers.
-    pub fn heap_handle_for_buffer_dims(
-        &mut self,
-        block: usize,
-        index: V,
-        nonuniform: bool,
-        props: (u32, u32),
-        bounded: bool,
-    ) -> V {
-        let limit = if bounded {
-            0
-        } else {
-            VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
-        };
-        let index = if limit != 0 {
-            let null = self.m.i32(limit);
-            let i32t = self.t.i32;
-            let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, null]);
-            self.m.tag(v, super::bitcode::Tag::Clamp);
-            v
-        } else {
-            index
-        };
-        let index = if !nonuniform {
-            self.flags |= flags::WAVE_OPS;
-            let i32t = self.t.i32;
-            self.op(block, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[index])
-        } else {
-            index
-        };
-        self.flags |= flags::RESOURCE_HEAP;
-        self.nonuniform_handles += u32::from(nonuniform);
-        let (s, n) = (self.m.bool(false), self.m.bool(nonuniform));
-        let h = self.op(
-            block,
-            "createHandleFromHeap",
-            Attr::ReadNone,
-            self.t.handle,
-            218,
-            &[index, s, n],
-        );
-        self.annotate(block, h, props.0, props.1)
-    }
-
     /// The finished container.
-    pub fn finish(self) -> Vec<u8> {
-        self.finish_with_flags().0
-    }
-
-    /// The finished container and its post-optimisation shader flags.
-    pub fn finish_with_flags(mut self) -> (Vec<u8>, u64) {
+    pub fn finish(mut self) -> Vec<u8> {
         if self.pixel {
             // Reading a per-vertex value with attributeAtVertex needs a
             // constant input, even when the source declaration was smooth.
@@ -1041,7 +984,7 @@ impl Shader {
             parts.push((b"PSG1", &psg1));
         }
         parts.extend([(b"PSV0", &psv0[..]), (b"HASH", &hash), (b"DXIL", &dxil)]);
-        (container::build(&parts), self.flags)
+        container::build(&parts)
     }
 
     /// The user-data buffer's annotation carries its size, known only now.

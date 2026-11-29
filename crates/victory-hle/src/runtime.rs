@@ -276,23 +276,17 @@ pub fn use_console_timers() {
 /// program that keeps the processors busy at normal priority (a build, a
 /// virus scan) starved it, loading took 40 to 60 s instead of 28 to 33, and
 /// the opening ran without the models that were to be there (runs cpu-1,
-/// play-1125-0203). The process runs at high priority, as long as it runs.
-/// `VICTORY_PROCESS_PRIORITY=above`: above normal (as before 2026-11-27);
-/// `normal`: as it was started.
+/// play-1125-0203). The process runs above normal, as long as it runs.
+/// `VICTORY_PROCESS_PRIORITY=normal`: as it was started.
 #[cfg(windows)]
 fn ahead_of_other_programs() {
-    use windows_sys::Win32::System::Threading::{
-        ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, HIGH_PRIORITY_CLASS, SetPriorityClass,
-    };
-    let asked = std::env::var("VICTORY_PROCESS_PRIORITY").unwrap_or_default();
-    let class = match asked.trim() {
-        "normal" | "0" => return,
-        "above" => ABOVE_NORMAL_PRIORITY_CLASS,
-        _ => HIGH_PRIORITY_CLASS,
-    };
+    use windows_sys::Win32::System::Threading::{ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, SetPriorityClass};
+    if std::env::var_os("VICTORY_PROCESS_PRIORITY").is_some_and(|v| v == "normal" || v == "0") {
+        return;
+    }
     // SAFETY: a plain process setting.
-    let set = unsafe { SetPriorityClass(GetCurrentProcess(), class) } != 0;
-    tracing::info!(set, high = class == HIGH_PRIORITY_CLASS, "process priority raised (VICTORY_PROCESS_PRIORITY=above|normal)");
+    let set = unsafe { SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS) } != 0;
+    tracing::info!(set, "the process runs above normal priority (VICTORY_PROCESS_PRIORITY=normal: not)");
 }
 
 #[cfg(test)]

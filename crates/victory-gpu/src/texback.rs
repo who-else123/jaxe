@@ -126,9 +126,7 @@ impl Target {
 
 /// The readback resources and the allocation the pixels belong to.
 pub(crate) struct Back {
-    buffer: Option<ID3D12Resource>,
-    capacity: u64,
-    landed: AtomicBool,
+    buffer: ID3D12Resource,
     footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
     rows: Vec<u32>,
     mips: u32,
@@ -139,17 +137,6 @@ pub(crate) struct Back {
 impl Back {
     pub(crate) fn range(&self) -> (usize, usize) {
         (self.ticket.at, self.ticket.end)
-    }
-}
-
-impl Drop for Back {
-    fn drop(&mut self) {
-        if self.landed.load(Ordering::Acquire)
-            && self.capacity > 0
-            && let Some(buffer) = self.buffer.take()
-        {
-            crate::host::give_read_back_buffer(buffer, self.capacity);
-        }
     }
 }
 
@@ -190,7 +177,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
             .checked_mul(u64::from(format.Depth))?;
         total = total.max(footprint.Offset.checked_add(pitched)?);
     }
-    let (buffer, capacity) = crate::host::take_read_back_buffer(host, total)?;
+    let buffer = host.read_back_buffer(total)?;
     for (i, footprint) in footprints.iter().enumerate() {
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -207,34 +194,17 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
         // SAFETY: an open list; the texture is in the copy-source state.
         unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
-    Some(Back {
-        buffer: Some(buffer),
-        capacity,
-        landed: AtomicBool::new(false),
-        footprints,
-        rows,
-        mips,
-        layout: target.layout,
-        ticket: target.ticket,
-    })
+    Some(Back { buffer, footprints, rows, mips, layout: target.layout, ticket: target.ticket })
 }
 
 /// Once the list has run, tile its texels back into the same title allocation.
 pub(crate) fn land(back: &Back) {
-    use std::cell::RefCell;
     static COPIED: AtomicU64 = AtomicU64::new(0);
     static STALE: AtomicU64 = AtomicU64::new(0);
-    thread_local! {
-        static TILED: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
-    }
-    if !back.ticket.valid.load(Ordering::Acquire) {
-        let skipped = STALE.fetch_add(1, Ordering::Relaxed) + 1;
-        if skipped.is_power_of_two() {
-            tracing::info!(skipped, "skipping texture readbacks whose title allocation changed");
-        }
-        return;
-    }
     let _mapping = crate::watch::title_memory_reading();
+    // The lock is held only to look at the ticket and while the bytes go into
+    // title memory, so backs can be tiled on several threads at once
+    // (`crate::host` lands a flight's backs side by side).
     if !back.ticket.valid.load(Ordering::Acquire) {
         let skipped = STALE.fetch_add(1, Ordering::Relaxed) + 1;
         if skipped.is_power_of_two() {
@@ -244,60 +214,44 @@ pub(crate) fn land(back: &Back) {
     }
     let (at, end) = back.range();
     let size = end - at;
-    let Some(buffer) = back.buffer.as_ref() else {
+    let mut tiled = vec![0u8; size];
+    // Keep title bytes the subresources do not cover.
+    if !crate::host::read_into(at as *const u8, &mut tiled) {
         return;
-    };
-    TILED.with(|cell| {
-        let mut tiled = cell.borrow_mut();
-        tiled.resize(size, 0);
-        // Keep title bytes the subresources do not cover.
-        if !crate::host::read_into(at as *const u8, &mut tiled) {
+    }
+    let mut data = std::ptr::null_mut();
+    // SAFETY: our read-back buffer, written by the list that has run.
+    unsafe {
+        if back.buffer.Map(0, None, Some(&mut data)).is_err() || data.is_null() {
             return;
         }
-        let mut data = std::ptr::null_mut();
-        // SAFETY: our read-back buffer, written by the list that has run.
-        unsafe {
-            if buffer.Map(0, None, Some(&mut data)).is_err() || data.is_null() {
-                return;
-            }
+    }
+    for (i, (footprint, &rows)) in back.footprints.iter().zip(&back.rows).enumerate() {
+        let (mip, slice) = (i as u32 % back.mips, i as u32 / back.mips);
+        let f = footprint.Footprint;
+        let pitch = f.RowPitch as usize;
+        let len = pitch * rows as usize * f.Depth as usize;
+        // SAFETY: the subresource's part of the mapped buffer.
+        let linear = unsafe { std::slice::from_raw_parts(data.cast::<u8>().add(footprint.Offset as usize), len) };
+        if let Err(e) = back.layout.tile(&mut tiled, mip, slice, linear, pitch, pitch * rows as usize) {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled"));
+            // SAFETY: mapped above.
+            unsafe { back.buffer.Unmap(0, None) };
+            return;
         }
-        for (i, (footprint, &rows)) in back.footprints.iter().zip(&back.rows).enumerate() {
-            let (mip, slice) = (i as u32 % back.mips, i as u32 / back.mips);
-            let f = footprint.Footprint;
-            let pitch = f.RowPitch as usize;
-            let len = pitch * rows as usize * f.Depth as usize;
-            // SAFETY: the subresource's part of the mapped buffer.
-            let linear = unsafe {
-                std::slice::from_raw_parts(data.cast::<u8>().add(footprint.Offset as usize), len)
-            };
-            if let Err(e) = back
-                .layout
-                .tile(&mut tiled, mip, slice, linear, pitch, pitch * rows as usize)
-            {
-                static ONCE: std::sync::Once = std::sync::Once::new();
-                ONCE.call_once(|| tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled"));
-                // SAFETY: mapped above.
-                unsafe { buffer.Unmap(0, None) };
-                back.landed.store(true, Ordering::Release);
-                return;
-            }
-        }
-        // SAFETY: mapped above.
-        unsafe { buffer.Unmap(0, None) };
-        back.landed.store(true, Ordering::Release);
-        {
-            let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
-            if !back.ticket.valid.load(Ordering::Acquire) {
-                return;
-            }
-            crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
-        }
-        crate::watch::told(&[(at, size)]);
-        let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
-        if copied == 1 || copied.is_multiple_of(128) {
-            tracing::info!(copied, bytes = size, "texture readback landed");
-        }
-    });
+    }
+    // SAFETY: mapped above.
+    unsafe { back.buffer.Unmap(0, None) };
+    let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+    if !back.ticket.valid.load(Ordering::Acquire) {
+        return;
+    }
+    crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
+    let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
+    if copied == 1 || copied.is_multiple_of(128) {
+        tracing::info!(copied, bytes = size, "texture readback landed");
+    }
 }
 
 

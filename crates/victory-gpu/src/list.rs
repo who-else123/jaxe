@@ -210,11 +210,6 @@ impl Detached {
     pub(crate) fn release_tables(&mut self) {
         self._state.tables_done();
     }
-
-    /// Moves this list's dynamic descriptor ranges into `out` for batched release.
-    pub(crate) fn take_tables(&mut self, out: &mut Vec<(usize, u64, u32, u32)>) {
-        self._state.take_tables(out);
-    }
 }
 
 /// A host list that has run and waits to be used again, and the bytes of
@@ -235,16 +230,75 @@ unsafe impl Send for Idle {}
 /// four in ten a budget and an argument buffer (run 61: "104 host lists
 /// made 21.2 ms" a frame, and the graphics kernel's time to free them).
 #[cfg(windows)]
-static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::new(), 0));
+static IDLE: std::sync::Mutex<Pool> = std::sync::Mutex::new(Pool {
+    lists: Vec::new(),
+    bytes: 0,
+    low: 0,
+    since_ms: 0,
+});
+
+/// The idle host lists, the upload memory they keep between them, and the
+/// fewest there were since `since_ms`: as many as none took in that time,
+/// which [`recycle`] may let go.
+#[cfg(windows)]
+struct Pool {
+    lists: Vec<Idle>,
+    bytes: u64,
+    low: usize,
+    since_ms: u64,
+}
 
 /// The most host lists kept idle (128 were too few: flights land several at
 /// a time, so lists were thrown away and others made in the same frame, with
 /// their preludes and buffers, 12 % of the submitting thread in the opening,
-/// profile cpu-1), and the most upload memory they may keep
-/// between them (a list keeps scratch chunks over a reset only while lists
-/// do not share them, `VICTORY_SCRATCH_POOL=0`).
+/// profile cpu-1). `VICTORY_LIST_IDLE_MOST=N`: N instead of 512, from 16 to
+/// 4096.
 #[cfg(windows)]
-const IDLE_MOST: (usize, u64) = (512, 256 << 20);
+fn idle_most() -> usize {
+    static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        let set = std::env::var("VICTORY_LIST_IDLE_MOST")
+            .ok()
+            .and_then(|v| v.trim().parse().ok());
+        set.map_or(512, |n: usize| n.clamp(16, 4096))
+    })
+}
+
+/// The most upload memory idle host lists may keep between them (a list
+/// keeps scratch chunks over a reset only while lists do not share them,
+/// `VICTORY_SCRATCH_POOL=0`).
+#[cfg(windows)]
+const IDLE_BYTES: u64 = 512 << 20;
+
+/// How long idle host lists none took may stay before some are let go, in
+/// milliseconds (0, by default: they stay, as before;
+/// `VICTORY_LIST_IDLE_TRIM_S=N`, N seconds, 10 to try). A D3D12 allocator
+/// keeps its memory over a reset, so an idle list keeps the most its
+/// commands ever took.
+#[cfg(windows)]
+fn trim_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        let set = std::env::var("VICTORY_LIST_IDLE_TRIM_S")
+            .ok()
+            .and_then(|v| v.trim().parse().ok());
+        set.map_or(0, |s: u64| s.saturating_mul(1000))
+    })
+}
+
+/// Idle host lists a trim always leaves.
+#[cfg(any(windows, test))]
+const TRIM_FLOOR: usize = 16;
+/// The most idle host lists one trim lets go.
+#[cfg(any(windows, test))]
+const TRIM_PER_TICK: usize = 32;
+
+/// How many idle host lists a trim lets go when `low` of them were never
+/// taken in its window: those above `floor`, `per_tick` at most.
+#[cfg(any(windows, test))]
+fn trim_count(low: usize, floor: usize, per_tick: usize) -> usize {
+    low.saturating_sub(floor).min(per_tick)
+}
 
 /// Whether host lists that have run are used again (on by default;
 /// `VICTORY_LIST_POOL=0`: each is made new and thrown away, as before).
@@ -258,18 +312,56 @@ fn pools() -> bool {
 /// after its reset, or a new one.
 #[cfg(windows)]
 fn fresh_list() -> Option<crate::host::HostList> {
+    if crate::host::emergency_pressure() {
+        trim_idle(8);
+    }
     let idle = {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        let taken = idle.0.pop();
+        let taken = idle.lists.pop();
         if let Some(Idle(_, bytes)) = &taken {
-            idle.1 -= bytes;
+            idle.bytes -= bytes;
         }
+        idle.low = idle.low.min(idle.lists.len());
         taken
     };
     match idle {
         Some(Idle(list, _)) => Some(list),
-        None => crate::host::host().and_then(|h| h.new_list().ok()),
+        None => crate::host::host().and_then(|h| {
+            h.maybe_emergency_reclaim("fresh_list");
+            h.new_list().ok()
+        }),
     }
+}
+
+/// Drops every idle host list immediately to reclaim command-allocator and
+/// shared GPU memory after an `E_OUTOFMEMORY` allocation failure.
+#[cfg(windows)]
+pub(crate) fn drain_idle() -> usize {
+    let gone: Vec<Idle> = {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        idle.bytes = 0;
+        idle.low = 0;
+        std::mem::take(&mut idle.lists)
+    };
+    let n = gone.len();
+    drop(gone);
+    n
+}
+
+#[cfg(windows)]
+pub(crate) fn trim_idle(keep: usize) {
+    let mut dropped = Vec::new();
+    {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        while idle.lists.len() > keep {
+            if let Some(item) = idle.lists.pop() {
+                idle.bytes -= item.1;
+                dropped.push(item);
+            }
+        }
+        idle.low = idle.low.min(idle.lists.len());
+    }
+    drop(dropped);
 }
 
 /// The host sides of lists whose submission has run (submissions are
@@ -281,11 +373,49 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     if !pools() {
         return;
     }
-    for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
-        // The descriptor slots and the upload memory its commands named.
-        drop(_state);
-        drop(_uploads);
-        if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+    keep_idle(
+        lists.into_iter().map(|Detached { host, _uploads, _state }| {
+            // The descriptor slots and the upload memory its commands named.
+            drop(_state);
+            drop(_uploads);
+            host
+        }),
+        ran,
+    );
+}
+
+/// [`recycle`] for lists sent ahead whose flight has landed: what their
+/// commands held waits `bury_lag` more submissions via `retire`, while the
+/// host lists and their allocators/preludes are reset and returned to the
+/// pool immediately so command-allocator memory does not accumulate.
+#[cfg(windows)]
+pub(crate) fn recycle_landed(lists: Vec<Detached>, ran: &[usize]) {
+    if !pools() {
+        crate::host::retire(lists);
+        return;
+    }
+    keep_idle(
+        lists.into_iter().map(|Detached { host, _uploads, _state }| {
+            let held = host.take_held();
+            crate::host::retire((held, _uploads, _state));
+            host
+        }),
+        ran,
+    );
+}
+
+#[cfg(windows)]
+fn keep_idle(lists: impl Iterator<Item = crate::host::HostList>, ran: &[usize]) {
+    let limit = if crate::host::emergency_pressure() {
+        idle_most().min(8)
+    } else {
+        idle_most()
+    };
+    for (i, host) in lists.enumerate() {
+        if !ran.contains(&i)
+            || host.should_retire()
+            || IDLE.lock().unwrap_or_else(|e| e.into_inner()).lists.len() >= limit
+        {
             continue;
         }
         // As the title's reset does: what the list kept for its commands
@@ -293,11 +423,31 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         host.reset();
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-            idle.0.push(Idle(host, bytes));
-            idle.1 += bytes;
+        if idle.lists.len() < limit && idle.bytes + bytes <= IDLE_BYTES {
+            idle.lists.push(Idle(host, bytes));
+            idle.bytes += bytes;
         }
     }
+    let window = trim_ms();
+    if window == 0 {
+        return;
+    }
+    // What none took in the window goes, the longest idle first (the bottom
+    // of the stack), dropped out of the lock as a full pool drops a list.
+    let gone: Vec<Idle> = {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let now = crate::host::now_ms();
+        if now.saturating_sub(idle.since_ms) < window {
+            return;
+        }
+        let n = trim_count(idle.low, TRIM_FLOOR, TRIM_PER_TICK);
+        let gone: Vec<Idle> = idle.lists.drain(..n).collect();
+        idle.bytes -= gone.iter().map(|Idle(_, b)| b).sum::<u64>();
+        idle.low = idle.lists.len();
+        idle.since_ms = now;
+        gone
+    };
+    drop(gone);
 }
 
 /// A wait for a memory value recorded into list `this`, with waits cut
@@ -409,16 +559,10 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = fresh_list() else {
-            continue;
-        };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which wants it closed.
-        fresh.close();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = list.host.replace(fresh) else {
+        let Some(host) = list.host.take() else {
             continue;
         };
         let earlier = std::mem::take(&mut list.earlier);
@@ -481,17 +625,11 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.push(i);
             continue;
         }
-        let Some(fresh) = fresh_list() else {
-            continue;
-        };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which wants it closed.
-        fresh.close();
         let list = this.cast_mut().cast::<List>();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let (host, uploads, state) = unsafe {
-            let Some(host) = (*list).host.replace(fresh) else {
+            let Some(host) = (*list).host.take() else {
                 continue;
             };
             let uploads =
@@ -612,13 +750,11 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         newer: [0; 256],
         uploads: Default::default(),
         #[cfg(windows)]
-        host: crate::host::host().filter(|_| !thin).and_then(|h| match h.new_list() {
-            Ok(list) => Some(list),
-            Err(e) => {
-                tracing::warn!(error = %e, "no host command list");
-                None
-            }
-        }),
+        host: if !thin {
+            fresh_list()
+        } else {
+            None
+        },
         #[cfg(windows)]
         state: {
             let mut state = crate::draw::State::default();
@@ -687,15 +823,23 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     {
         // SAFETY: the title passes one of our lists, and neither records
         // into it nor submits it during its reset.
-        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        list.earlier.clear();
-        list.gate.clear();
+        let had_host = {
+            let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+            list.earlier.clear();
+            list.gate.clear();
+            let had = list.host.is_some();
+            if !had {
+                list.host = fresh_list();
+            }
+            had
+        };
+        with_state(this, |host, state| {
+            if had_host {
+                host.reset();
+            }
+            state.reset(pipeline);
+        });
     }
-    #[cfg(windows)]
-    with_state(this, |host, state| {
-        host.reset();
-        state.reset(pipeline);
-    });
     crate::pipeline::bound(pipeline);
     #[cfg(not(windows))]
     let _ = this;
@@ -732,12 +876,17 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             // (`HostList::transition`); subresources are not told apart.
             let wanted = crate::host::texture_state(b.last as u32);
             let (texture, before) = list.transition(b.first, wanted)?;
+            let before_legal = crate::host::legal_state(texture, before);
+            let after_legal = crate::host::legal_state(texture, wanted);
+            if before_legal == after_legal {
+                return None;
+            }
             Some(Barrier {
                 kind: 0,
                 flags: 0,
                 first: texture.as_raw().cast_const().cast(),
-                second: 0xffff_ffff | (u64::from(before) << 32),
-                last: u64::from(crate::host::legal_state(texture, wanted)),
+                second: 0xffff_ffff | (u64::from(before_legal) << 32),
+                last: u64::from(after_legal),
             })
         }
         1 => Some(Barrier {
@@ -792,15 +941,22 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         }
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-        let mut host: Vec<Barrier> = barriers
-            .iter()
-            .filter_map(|b| host_barrier(list, b))
-            .collect();
+        let mut host: crate::draw::Few<Barrier, 16> = crate::draw::Few::new_with(UAV_BARRIER);
+        let mut needs_uav = false;
+        for b in barriers {
+            if let Some(hb) = host_barrier(list, b) {
+                host.push(hb);
+            } else if !needs_uav
+                && b.kind != 1
+                && !b.first.is_null()
+                && crate::resource::buffer_bytes(b.first).is_some()
+            {
+                needs_uav = true;
+            }
+        }
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
-        if barriers.iter().any(|b| {
-            b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
-        }) {
+        if needs_uav {
             host.push(UAV_BARRIER);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
@@ -966,7 +1122,6 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             crate::resource::buffer_bytes(dst),
             crate::resource::buffer_bytes(src),
         ) {
-            with_state(this, |_, state| state.copied());
             buffer_copy(this, list, to, from, a.min(b) as usize);
         }
     }
@@ -1380,7 +1535,9 @@ extern "system" fn clear_rtv(
             unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
         });
         const RENDER_TARGET: u32 = 0x4;
-        let rtv = host.rtv(Some(texture), record.desc().as_ref());
+        let Some(rtv) = host.rtv(Some(texture), record.desc().as_ref()) else {
+            return;
+        };
         // SAFETY: an open list, a fresh view of a live texture.
         unsafe {
             if let Some((_, before)) = list.transition(record.resource, RENDER_TARGET) {
@@ -1391,7 +1548,7 @@ extern "system" fn clear_rtv(
                     State(RENDER_TARGET as i32),
                 )]);
             }
-            list.list.ClearRenderTargetView(rtv, color, rects);
+            list.list.ClearRenderTargetView(rtv.handle, color, rects);
         }
     }
     #[cfg(not(windows))]
@@ -1434,11 +1591,13 @@ extern "system" fn clear_dsv(
         if crate::resource::depth_and_unordered(record.resource) {
             crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        let dsv = host.dsv(texture, record.depth_desc().as_ref());
+        let Some(dsv) = host.dsv(texture, record.depth_desc().as_ref()) else {
+            return;
+        };
         // SAFETY: an open list, a fresh view of a live texture.
         unsafe {
             list.list
-                .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
+                .ClearDepthStencilView(dsv.handle, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
         };
     }
     #[cfg(not(windows))]
@@ -2160,7 +2319,7 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
         && let Some(list) = host_list(this)
     {
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
-        with_state(this, |_, state| state.synced());
+        with_state(this, |_, state| state.fence());
         // SAFETY: the same layout; no resource named.
         let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
         // SAFETY: an open list.
@@ -2174,12 +2333,10 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
 /// 64 bits: done when the list has run, as the GPU would. Flag 1 writes the
 /// GPU timestamp instead (64-bit form), flag 2 the system timestamp.
 extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
-    with_state(this, |_, state| state.copied());
     defer_write(this, address, Written::Value(u64::from(value)), 4);
     value_written(this, address, u64::from(value));
 }
 extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, flags: u32) {
-    with_state(this, |_, state| state.copied());
     const GPU_TIMESTAMP: u32 = 1;
     const SYSTEM_TIMESTAMP: u32 = 2;
     let what = match flags {
@@ -2392,6 +2549,41 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[test]
+    fn trim_count_keeps_the_floor_and_the_step() {
+        assert_eq!(trim_count(0, TRIM_FLOOR, TRIM_PER_TICK), 0);
+        assert_eq!(trim_count(TRIM_FLOOR, TRIM_FLOOR, TRIM_PER_TICK), 0);
+        assert_eq!(trim_count(TRIM_FLOOR + 5, TRIM_FLOOR, TRIM_PER_TICK), 5);
+        assert_eq!(trim_count(4096, TRIM_FLOOR, TRIM_PER_TICK), TRIM_PER_TICK);
+    }
+
+    /// The low-water mark as `fresh_list` and `recycle` keep it, on plain
+    /// numbers: the bytes of each idle list, their total, and the fewest
+    /// there were since the last trim.
+    #[test]
+    fn a_trim_lets_go_what_none_took() {
+        let mut lists: Vec<u64> = (0..100).collect();
+        let mut bytes: u64 = lists.iter().sum();
+        let mut low = lists.len();
+        // A push never raises it.
+        lists.push(7);
+        bytes += 7;
+        assert_eq!(low, 100);
+        // A window with no pops: all but the floor were idle, a step at most.
+        let n = trim_count(low, TRIM_FLOOR, TRIM_PER_TICK);
+        assert_eq!(n, (100 - TRIM_FLOOR).min(TRIM_PER_TICK));
+        let gone: Vec<u64> = lists.drain(..n).collect();
+        bytes -= gone.iter().sum::<u64>();
+        low = lists.len();
+        // The longest idle went, and the total is what is left.
+        assert_eq!(gone[0], 0);
+        assert_eq!(bytes, lists.iter().sum::<u64>());
+        // A pop lowers it.
+        lists.pop();
+        low = low.min(lists.len());
+        assert_eq!(low, lists.len());
+    }
 
     #[test]
     fn every_inline_command_falls_back_to_the_table() {

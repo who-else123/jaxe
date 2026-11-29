@@ -9,15 +9,15 @@
 //! and bounded by a multiple of it.
 //!
 //! That a stand-in can be put there, and in which of the program's images,
-//! is beloooo's find (VIctory-Belobug-AMD, 06031237, 4f45ab88, cd9f78ce,
-//! GPL-3.0-or-later), which puts a constant there, shaded in creases from the
-//! scene's depth. The estimate here is worked out from the frame instead, so
-//! it follows the hour, the room and its lamps by itself: the light the
-//! visible surfaces send out (the title keeps it for its own screen traces:
-//! `CS_CacheScreenSpaceRadiance`, the frame before) is averaged in 64x36
-//! cells, and every point gets the mean of the cells weighted by the share of
-//! its surroundings they cover, as a directional value (first-order harmonics
-//! at 160x90 points, taken between them by depth).
+//! came from an earlier community patch (GPL-3.0-or-later) that puts a
+//! constant there, shaded in creases from the scene's depth. The estimate
+//! here is worked out from the frame instead, so it follows the hour, the
+//! room and its lamps by itself: the light the visible surfaces send out (the
+//! title keeps it for its own screen traces: `CS_CacheScreenSpaceRadiance`,
+//! the frame before) is averaged in 64x36 cells, and every point gets the
+//! mean of the cells weighted by the share of its surroundings they cover, as
+//! a directional value (first-order harmonics at 160x90 points, taken between
+//! them by depth).
 //!
 //! What it assumes: what is not on screen sends out what is (with a slow
 //! mean of the last seconds, so that turning into a dark corner is not black
@@ -26,7 +26,7 @@
 //! `VICTORY_AMBIENT`:
 //! - unset or `0`/`off`: the title's own output.
 //! - a number: that share of the estimate (1: all of it).
-//! - `constant:<level>`: the constant, as beloooo's fork has it.
+//! - `constant:<level>`: a flat constant stand-in.
 //!
 //! `VICTORY_AMBIENT_SHADE=<strength>,<radius in metres>` sets the creases.
 //!
@@ -34,7 +34,7 @@
 //! sky's light indoors too, a brown veil at sunset. `VICTORY_AMBIENT_AIR`
 //! bounds what the air scatters by a multiple of the light around.
 
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::s;
@@ -51,28 +51,24 @@ pub(crate) enum Role {
     /// Adds the lamps' light to what the air scatters (the last program
     /// that writes that volume before it is summed up along the view).
     Air,
-    /// Resolves the traced reflections (`CS_TemporalResolve2_Opaque`,
-    /// `CS_TemporalResolve1_Alpha`), before the copy transparent/decal
-    /// materials read.
+    /// Gives reflection rays that found nothing the sky probe's light
+    /// (`sr_tracing:CS_RayMiss`). Without rays that is every reflection: the
+    /// open sky at full strength in eyes and on wet or glossy surfaces even
+    /// indoors and in shade.
     Reflect,
-    /// Writes the title's glossy reflections for the last time in a frame
-    /// (`CS_UpdateHistory`).
-    Reflected,
 }
 
 /// The program's part in this, by its name in the container.
 pub(crate) fn role(container: &[u8]) -> Option<Role> {
     let has = |name: &[u8]| container.windows(name.len()).any(|w| w == name);
-    if has(b"CS_TemporalResolve2_Opaque") || has(b"CS_TemporalResolve1_Alpha") {
-        Some(Role::Reflect)
-    } else if has(b"CS_ScreenProbes_TemporalResolve") {
+    if has(b"CS_ScreenProbes_TemporalResolve") {
         Some(Role::Resolve)
     } else if has(b"CS_CacheScreenSpaceRadiance") {
         Some(Role::Radiance)
     } else if has(b"CS_AccumulateLocalLightInscatteringVolume") {
         Some(Role::Air)
-    } else if has(b"CS_UpdateHistory") {
-        Some(Role::Reflected)
+    } else if has(b"CS_RayMiss_de6b91a6") {
+        Some(Role::Reflect)
     } else {
         None
     }
@@ -86,11 +82,9 @@ pub(crate) const DEPTH: (u8, u32) = (0, 464);
 pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 /// Where the light the air scatters is.
 pub(crate) const AIR: (u8, u32) = (1, 32);
-/// Where `CS_TemporalResolve2_Opaque` and `CS_TemporalResolve1_Alpha` write
-/// resolved reflections (R9G9B9E5 as 32-bit integers).
-pub(crate) const REFLECTIONS_RESOLVE: [(u8, u32); 2] = [(1, 128), (1, 136)];
-/// Where `CS_UpdateHistory` writes glossy reflections (R9G9B9E5 as 32-bit integers).
-pub(crate) const REFLECTIONS: (u8, u32) = (1, 40);
+/// Where the ray-miss program writes the light of missed reflection rays
+/// (float RGB; its only image store).
+pub(crate) const REFLECT: (u8, u32) = (1, 104);
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Set {
@@ -113,9 +107,23 @@ fn set() -> Set {
     *SET.get_or_init(|| parse(&std::env::var("VICTORY_AMBIENT").unwrap_or_default()))
 }
 
-/// Whether the stand-in is on: set, and the title's rays find nothing.
+/// Optional cap on ray-traced indirect light (`VICTORY_AMBIENT_RT=<multiple>`):
+/// keeps the ambient stand-in active alongside `VICTORY_BVH_BUILDER=1`, capping
+/// blown-out RT blotches at `N` times the stand-in estimate while filling gaps.
+fn rt_cap() -> Option<f32> {
+    static CAP: OnceLock<Option<f32>> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("VICTORY_AMBIENT_RT")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+    })
+}
+
+/// Whether the stand-in is on: set, and either the title's rays find nothing
+/// or `VICTORY_AMBIENT_RT` keeps the stand-in active as an RT cap/fallback.
 pub(crate) fn on() -> bool {
-    set() != Set::Off && !crate::pipeline::builder_runs()
+    set() != Set::Off && (!crate::pipeline::builder_runs() || rt_cap().is_some())
 }
 
 /// The most the air scatters, as a multiple of the light around
@@ -128,27 +136,14 @@ fn air() -> f32 {
     })
 }
 
-/// Reflections bounds without rays (`VICTORY_AMBIENT_REFLECT=<cap>[,<floor>]`,
-/// as multiples of the scene's slow-mean ambient light; unset or `0`: left alone).
-/// Filters uninitialized magenta garbage, caps unoccluded indoor glare, and
-/// raises zero reflections on glossy/retroreflective surfaces to `floor`.
-fn reflect_bounds() -> Option<[f32; 2]> {
-    static SET: OnceLock<Option<[f32; 2]>> = OnceLock::new();
+/// The most a missed reflection ray brings, as a multiple of the light
+/// around its pixel (`VICTORY_AMBIENT_REFLECT=<multiple>`; unset or 0: the
+/// sky probe's light as the title has it).
+fn reflect() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
     *SET.get_or_init(|| {
-        let raw = std::env::var("VICTORY_AMBIENT_REFLECT").ok()?;
-        let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed == "0" || trimmed.eq_ignore_ascii_case("off") {
-            return None;
-        }
-        let mut parts = trimmed.split(',').map(|p| p.trim().parse::<f32>().ok());
-        let cap = parts.next().flatten().filter(|v| v.is_finite() && *v > 0.0)?;
-        let floor = parts
-            .next()
-            .flatten()
-            .filter(|v| v.is_finite() && *v >= 0.0)
-            .unwrap_or(0.0)
-            .min(cap);
-        Some([cap, floor])
+        let set = std::env::var("VICTORY_AMBIENT_REFLECT").unwrap_or_default();
+        set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0).unwrap_or(0.0)
     })
 }
 
@@ -370,6 +365,33 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
 }
 #endif
 
+#ifdef REFLECT
+RWTexture2D<float4> mirror : register(u0);
+// What a missed reflection ray brought (the sky probe) is no more than a
+// multiple of the light around its pixel: the points' means, taken between
+// the four around by place only (no depth here).
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void cap_reflect(uint3 at : SV_DispatchThreadID) {
+    if (at.x >= width || at.y >= height) return;
+    float2 g = (float2(at.xy) + 0.5) / float2(width, height) * float2(PX, PY) - 0.5;
+    int2 g0 = int2(floor(g));
+    float2 f = g - float2(g0);
+    float3 all = 0;
+    for (int k = 0; k < 4; k++) {
+        int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
+        float2 b = float2(k & 1 ? f.x : 1 - f.x, k >> 1 ? f.y : 1 - f.y);
+        uint at0 = (q.y * PX + q.x) * 3;
+        all += b.x * b.y * float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+    }
+    all = lerp(all, cells[CELLS].rgb, 0.2) * level;
+    float cap = max(dot(all, LUMA) * most, 1e-6);
+    float4 c = mirror[at.xy];
+    float has = dot(max(c.rgb, 0.0), LUMA);
+    if (has > cap || any(isnan(c.rgb))) mirror[at.xy] = float4(any(isnan(c.rgb)) ? 0.0 : c.rgb * (cap / has), c.a);
+}
+#endif
+
 #ifdef RAISE
 RWTexture2D<uint> light : register(u0);
 float3 unpack(uint v) {
@@ -397,7 +419,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float3 dy = abs(u.z - c.z) < abs(d.z - c.z) ? c - u : d - c;
     float3 n = normalize(cross(dy, dx) + float3(0, 0, -1e-9));
     if (dot(n, c) > 0.0) n = -n;
-    // How open it is (as in beloooo's cd9f78ce).
+    // How open the point is against surrounding depth samples.
     float open = 1.0;
     float px = min(radius * size.y / (2.0 * tan_y * c.z), 128.0);
     float noise = frac(52.9829189 * frac(dot(float2(p), float2(0.06711056, 0.00583715))));
@@ -443,8 +465,10 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
     float3 was = unpack(light[p]);
-    // Magenta (green far below red and blue) is what the probes' memory held, not light.
+    // Filter magenta/violet garbage probes left by uninitialized/corrupted memory.
     if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
+    // Also drop bluer violet probe garbage (blue > 2.5x green and > red); keeps sky and sunsets intact.
+    if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
     float left = dot(was, LUMA);
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
@@ -464,61 +488,6 @@ void raise(uint3 at : SV_DispatchThreadID) {
         stats.InterlockedAdd(8, uint(min(dot(found, LUMA), 1000.0) * 256.0), ignored);
         stats.InterlockedAdd(12, uint(min(dot(written, LUMA), 1000.0) * 256.0), ignored);
     }
-}
-#endif
-
-#ifdef REFLECT
-RWTexture2D<uint> light : register(u0);
-float3 unpack(uint v) {
-    return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * exp2(float(v >> 27) - 24.0);
-}
-uint pack(float3 c) {
-    c = clamp(c, 0.0, 65408.0);
-    float top = max(c.r, max(c.g, c.b));
-    int e = clamp(int(floor(log2(max(top, 1e-9)))) + 16, 0, 31);
-    float scale = exp2(float(24 - e));
-    if (top * scale >= 511.5) { e = min(e + 1, 31); scale = exp2(float(24 - e)); }
-    uint3 m = min(uint3(c * scale + 0.5), 511u);
-    return m.r | (m.g << 9) | (m.b << 18) | (uint(e) << 27);
-}
-// Glossy reflections without rays: strip magenta garbage, cap unoccluded glare
-// at `air` * local ambient (the four nearby points + 20% slow mean, as PR #314),
-// and raise zero reflections (retroreflective signs, reflectors, water) to
-// `most` * local ambient.
-[RootSignature(RS)]
-[numthreads(8, 8, 1)]
-void fix_reflect(uint3 at : SV_DispatchThreadID) {
-    uint w, h;
-    light.GetDimensions(w, h);
-    if (at.x >= w || at.y >= h) return;
-    int2 p = int2(at.xy);
-    float3 around = float3(1.0, 0.98, 0.94) * constant;
-    if (constant <= 0.0) {
-        float2 g = (float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY) - 0.5;
-        int2 g0 = int2(floor(g));
-        float2 f = g - float2(g0);
-        around = 0;
-        for (int k = 0; k < 4; k++) {
-            int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
-            float2 b = float2(k & 1 ? f.x : 1 - f.x, k >> 1 ? f.y : 1 - f.y);
-            uint at0 = (q.y * PX + q.x) * 3;
-            around += b.x * b.y * float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
-        }
-        around = lerp(around, cells[CELLS].rgb, 0.2) * level;
-    }
-    float base_luma = max(dot(around, LUMA), 1e-6);
-    float3 was = unpack(light[p]);
-    if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
-    float has = dot(was, LUMA);
-    float cap = base_luma * air;
-    float floor_luma = base_luma * most;
-    float3 out_c = was;
-    if (has > cap) {
-        out_c = was * (cap / has);
-    } else if (floor_luma > 0.0 && has < floor_luma) {
-        out_c = around * most;
-    }
-    light[p] = pack(out_c);
 }
 #endif
 "#;
@@ -571,7 +540,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let gather = pipeline("GATHER", s!("gather"))?;
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline("AIR", s!("clear_air"))?;
-    let reflect = pipeline("REFLECT", s!("fix_reflect"))?;
+    let reflect = pipeline("REFLECT", s!("cap_reflect"))?;
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
@@ -623,7 +592,7 @@ pub(crate) struct Views {
     /// The image the title's program just wrote.
     pub(crate) image: D3D12_GPU_DESCRIPTOR_HANDLE,
     /// The scene's depth, for [`Role::Resolve`].
-    pub(crate) depth: D3D12_GPU_DESCRIPTOR_HANDLE,
+    pub(crate) depth: Option<D3D12_GPU_DESCRIPTOR_HANDLE>,
     /// The size of the image, and how many slices it has.
     pub(crate) size: [u32; 2],
     pub(crate) slices: u32,
@@ -648,24 +617,16 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     if role == Role::Air && (constant > 0.0 || air() == 0.0) {
         return false;
     }
-    let reflect = if matches!(role, Role::Reflect | Role::Reflected) {
-        let Some(bounds) = reflect_bounds() else {
-            return false;
-        };
-        Some(bounds)
-    } else {
-        None
-    };
-    static SAID: [std::sync::atomic::AtomicBool; 5] = [const { std::sync::atomic::AtomicBool::new(false) }; 5];
-    let slot = match role {
-        Role::Resolve => 0,
-        Role::Radiance => 1,
-        Role::Air => 2,
-        Role::Reflect => 3,
-        Role::Reflected => 4,
-    };
-    if !SAID[slot].swap(true, Ordering::Relaxed) {
-        tracing::info!(?role, size = ?views.size, level, constant, "a stand-in for the indirect light");
+    if role == Role::Reflect && (constant > 0.0 || reflect() == 0.0) {
+        return false;
+    }
+    static SAID: Mutex<u32> = Mutex::new(0);
+    {
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if *said < 4 {
+            *said += 1;
+            tracing::info!(?role, size = ?views.size, level, constant, "a stand-in for the indirect light");
+        }
     }
     list.keep(&pass.cells);
     list.keep(&pass.points);
@@ -679,8 +640,15 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[6] = views.size[0];
     words[7] = views.size[1];
     words[8] = follow(role).to_bits();
-    words[9] = reflect.map_or(4.0f32, |b| b[1]).to_bits();
-    words[10] = reflect.map_or_else(air, |b| b[0]).to_bits();
+    let most = if role == Role::Reflect {
+        reflect()
+    } else if crate::pipeline::builder_runs() {
+        rt_cap().unwrap_or(4.0)
+    } else {
+        4.0
+    };
+    words[9] = most.to_bits();
+    words[10] = air().to_bits();
     words[11] = u32::from(crate::lightprobe::on());
     words[12] = settle().map_or(0.0, |s| s.jump).to_bits();
     words[13] = settle().map_or(0.0, |s| s.fresh).to_bits();
@@ -693,7 +661,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
         l.SetComputeRoot32BitConstants(0, 15, words.as_ptr().cast(), 0);
-        l.SetComputeRootDescriptorTable(1, views.depth);
+        if let Some(depth) = views.depth {
+            l.SetComputeRootDescriptorTable(1, depth);
+        }
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
@@ -710,7 +680,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 KEPT.store(true, Ordering::Relaxed);
             }
             Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
-            Role::Reflect | Role::Reflected => run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1),
+            Role::Reflect => run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1),
             Role::Resolve => {
                 if constant == 0.0 {
                     run(&pass.place, 8, 9, 1);
@@ -742,9 +712,6 @@ mod tests {
         assert_eq!(role(b"..CS_ScreenProbes_TemporalResolve_a911b49c_Wrapped.."), Some(Role::Resolve));
         assert_eq!(role(b"..CS_CacheScreenSpaceRadiance_eed2fc35.."), Some(Role::Radiance));
         assert_eq!(role(b"CS_AccumulateLocalLightInscatteringVolume_7e2f5eef"), Some(Role::Air));
-        assert_eq!(role(b"CS_TemporalResolve2_Opaque_FrameStatistics_357e0818"), Some(Role::Reflect));
-        assert_eq!(role(b"CS_TemporalResolve1_Alpha_68979fba"), Some(Role::Reflect));
-        assert_eq!(role(b"CS_UpdateHistory_1234abcd"), Some(Role::Reflected));
         assert_eq!(role(b"CS_TemporalResolve"), None);
     }
 

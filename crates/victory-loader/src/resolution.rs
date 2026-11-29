@@ -43,65 +43,15 @@ use crate::frame_rate::Patched;
 /// Sizes the title has a display mode for (its own list, +0x615c0c0).
 pub const MODES: [(u32, u32); 5] = [(1280, 720), (1664, 936), (1920, 1080), (2560, 1440), (3840, 2160)];
 
-/// `VICTORY_OUTPUT=<w>x<h>` or `auto`/`native`: one of [`MODES`] (with
-/// `auto`/`native`, the largest mode that fits the primary monitor's current
-/// physical resolution). `None` if unset or not recognized (said why).
+/// `VICTORY_OUTPUT=<w>x<h>`: one of [`MODES`]. `None` if unset or not one
+/// (said why).
 pub fn asked_output() -> Option<(u32, u32)> {
     let spec = std::env::var("VICTORY_OUTPUT").ok()?;
-    let trimmed = spec.trim();
-    if trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("native") {
-        let detected = desktop_size();
-        let chosen = detected.map(|(w, h)| best_mode_for(w, h)).unwrap_or((1920, 1080));
-        match detected {
-            Some((dw, dh)) => println!(
-                "resolution: VICTORY_OUTPUT={trimmed} detected primary monitor {dw}x{dh} -> {}x{}",
-                chosen.0, chosen.1
-            ),
-            None => println!(
-                "resolution: VICTORY_OUTPUT={trimmed} could not query primary monitor -> fallback {}x{}",
-                chosen.0, chosen.1
-            ),
-        }
-        return Some(chosen);
-    }
-    let size = parse_output(trimmed);
+    let size = parse_output(&spec);
     if size.is_none() {
-        eprintln!("VIctory: VICTORY_OUTPUT={spec}: expected auto, native, or one of the title's modes: 1920x1080, 2560x1440, 1280x720, 1664x936, 3840x2160");
+        eprintln!("VIctory: VICTORY_OUTPUT={spec}: expected one of the title's modes: 1920x1080, 2560x1440, 1280x720, 1664x936, 3840x2160");
     }
     size
-}
-
-/// The best title display mode from [`MODES`] for a monitor of `w`×`h`:
-/// exact match if present, else the largest mode fitting inside `w`×`h`,
-/// else the smallest mode.
-pub fn best_mode_for(w: u32, h: u32) -> (u32, u32) {
-    if MODES.contains(&(w, h)) {
-        return (w, h);
-    }
-    MODES
-        .iter()
-        .copied()
-        .filter(|&(mw, mh)| mw <= w && mh <= h)
-        .max_by_key(|&(mw, mh)| u64::from(mw) * u64::from(mh))
-        .unwrap_or(MODES[0])
-}
-
-/// Physical pixel resolution of the primary display (DPI-independent).
-#[cfg(windows)]
-fn desktop_size() -> Option<(u32, u32)> {
-    use windows_sys::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
-    // SAFETY: plain zeroed Win32 struct with `dmSize` set before calling EnumDisplaySettingsW.
-    let mut dm: DEVMODEW = unsafe { std::mem::zeroed() };
-    dm.dmSize = size_of::<DEVMODEW>() as u16;
-    // SAFETY: querying the primary display's current physical resolution.
-    let ok = unsafe { EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut dm) };
-    (ok != 0 && dm.dmPelsWidth > 0 && dm.dmPelsHeight > 0)
-        .then_some((dm.dmPelsWidth, dm.dmPelsHeight))
-}
-
-#[cfg(not(windows))]
-fn desktop_size() -> Option<(u32, u32)> {
-    None
 }
 
 pub fn parse_output(spec: &str) -> Option<(u32, u32)> {
@@ -147,71 +97,6 @@ pub fn asked_upscaler() -> Option<u32> {
         eprintln!("VIctory: VICTORY_UPSCALER={spec}: expected 6 (the title's own) or 7 (FidelityFX)");
     }
     kind
-}
-
-/// Series X 4K FSR preset (`VICTORY_FSR_4K=quality|balanced|performance`),
-/// setting both the AMD SDK quality mode stored at `[r14+0x90]` (so the title
-/// applies the matching mip-map LOD bias and jitter cadence) and the render
-/// scale, ported from DexNom/VIctory ab34a8b2 / Belobug cd8dfc0.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FsrPreset {
-    Quality,
-    Balanced,
-    Performance,
-}
-
-impl FsrPreset {
-    pub fn parse(spec: &str) -> Option<Self> {
-        match spec.trim().to_ascii_lowercase().as_str() {
-            "quality" => Some(Self::Quality),
-            "balanced" => Some(Self::Balanced),
-            "performance" => Some(Self::Performance),
-            _ => None,
-        }
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Quality => "quality",
-            Self::Balanced => "balanced",
-            Self::Performance => "performance",
-        }
-    }
-
-    /// AMD SDK `FFX_UPSCALE_QUALITY_MODE` value (`1..=3`).
-    pub fn mode(self) -> u8 {
-        match self {
-            Self::Quality => 1,
-            Self::Balanced => 2,
-            Self::Performance => 3,
-        }
-    }
-
-    pub fn render_scale(self) -> f32 {
-        match self {
-            Self::Quality => 2.0 / 3.0,
-            Self::Balanced => 1.0 / 1.7,
-            Self::Performance => 0.5,
-        }
-    }
-
-    pub fn render_size(self) -> [u32; 2] {
-        [3840.0, 2160.0].map(|size| (size * self.render_scale()) as u32)
-    }
-}
-
-/// `VICTORY_FSR_4K=quality|balanced|performance` (`0` or unset: off).
-pub fn asked_fsr_4k() -> Option<FsrPreset> {
-    let spec = std::env::var("VICTORY_FSR_4K").ok()?;
-    let trimmed = spec.trim();
-    if trimmed == "0" || trimmed.is_empty() {
-        return None;
-    }
-    let preset = FsrPreset::parse(trimmed);
-    if preset.is_none() {
-        eprintln!("VIctory: VICTORY_FSR_4K={spec}: expected quality, balanced, performance or 0");
-    }
-    preset
 }
 
 /// A place to change: its offset in the image and the bytes there
@@ -359,50 +244,6 @@ pub fn picker_code(kind: u32) -> Vec<u8> {
     c
 }
 
-/// Patches [`PICKER`] preserving its capability check while selecting FSR (7)
-/// at `+0x31` (`0x007e_9421`: `mov eax, 7 ; nop ; nop ; nop`).
-pub fn picker_fsr_code() -> Vec<u8> {
-    const SELECT: usize = 0x31;
-    let mut c = PICKER.bytes.to_vec();
-    c[SELECT..SELECT + 8].copy_from_slice(&[0xb8, 7, 0, 0, 0, 0x90, 0x90, 0x90]);
-    c
-}
-
-/// What goes at [`FFX_SCALE`] for [`FsrPreset`]: stores the real AMD SDK
-/// quality mode (`1..=3`) into `[r14+0x90]`, jumps to the scaled-scene load
-/// (`+0x32`), and for `Balanced`/`Performance` points that load at the preset
-/// scale written into the unreachable native-scale load's RIP operand bytes
-/// (`+0x2c`, leaving the title's shared read-only constants untouched).
-pub fn fsr_4k_code(preset: FsrPreset) -> Vec<u8> {
-    const MODE_AT: usize = 0x1a;
-    const NATIVE_LOAD: usize = 0x28;
-    const QUALITY_LOAD: usize = 0x32;
-    let mut c = FFX_SCALE.bytes.to_vec();
-    c[MODE_AT..MODE_AT + 14].copy_from_slice(&[
-        0xb8,
-        preset.mode(),
-        0,
-        0,
-        0,
-        0x41,
-        0x89,
-        0x86,
-        0x90,
-        0,
-        0,
-        0,
-        0xeb,
-        0x0a,
-    ]);
-    if preset != FsrPreset::Quality {
-        let local_scale = NATIVE_LOAD + 4;
-        c[local_scale..local_scale + 4].copy_from_slice(&preset.render_scale().to_le_bytes());
-        let displacement = local_scale as i32 - (QUALITY_LOAD as i32 + 8);
-        c[QUALITY_LOAD + 4..QUALITY_LOAD + 8].copy_from_slice(&displacement.to_le_bytes());
-    }
-    c
-}
-
 /// Compares `site`'s bytes in the image of `size` bytes at `base`.
 ///
 /// # Safety
@@ -466,21 +307,11 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
     if let Some(s) = asked_render_scale() {
         asked.push((&OWN_SCALE, own_scale_code(s), format!("{s}")));
     }
-    if let Some(preset) = asked_fsr_4k() {
-        let [rw, rh] = preset.render_size();
-        asked.push((
-            &FFX_SCALE,
-            fsr_4k_code(preset),
-            format!("FSR 4K {} (mode {}, {}x{} -> 3840x2160)", preset.name(), preset.mode(), rw, rh),
-        ));
-        asked.push((&PICKER, picker_fsr_code(), "FSR 4K (returns 7)".into()));
-    } else {
-        if let Some(s) = asked_ffx_scale() {
-            asked.push((&FFX_SCALE, ffx_scale_code(s), format!("{s}")));
-        }
-        if let Some(kind) = asked_upscaler() {
-            asked.push((&PICKER, picker_code(kind), format!("returns {kind}")));
-        }
+    if let Some(s) = asked_ffx_scale() {
+        asked.push((&FFX_SCALE, ffx_scale_code(s), format!("{s}")));
+    }
+    if let Some(kind) = asked_upscaler() {
+        asked.push((&PICKER, picker_code(kind), format!("returns {kind}")));
     }
     for (site, code, value) in asked {
         // SAFETY: the caller's promise.
@@ -510,11 +341,6 @@ mod tests {
         assert_eq!(parse_render_scale("1"), Some(1.0));
         assert_eq!(parse_render_scale("0.4"), None);
         assert_eq!(parse_render_scale("1.5"), None);
-        assert_eq!(best_mode_for(2560, 1440), (2560, 1440));
-        assert_eq!(best_mode_for(3440, 1440), (2560, 1440));
-        assert_eq!(best_mode_for(1920, 1080), (1920, 1080));
-        assert_eq!(best_mode_for(3840, 2160), (3840, 2160));
-        assert_eq!(best_mode_for(1366, 768), (1280, 720));
     }
 
     /// The calls and loads in the bytes compared are the ones the
@@ -577,27 +403,6 @@ mod tests {
         assert!(changed.iter().all(|&i| (0x2c..0x30).contains(&i) || (0x36..0x3a).contains(&i) || (0x64..0x68).contains(&i)));
         assert_eq!(picker_code(7), [0xb8, 7, 0, 0, 0, 0xc3]);
         assert_eq!(pool_check_code(), [0x48, 0x3d, 0xff, 0xff, 0x1f, 0x00, 0xeb, 0x01]);
-        // `VICTORY_FSR_4K` preset code preserves capability check and sets real SDK quality mode.
-        let p7 = picker_fsr_code();
-        assert_eq!(p7.len(), PICKER.bytes.len());
-        assert_eq!(&p7[0x31..0x39], &[0xb8, 7, 0, 0, 0, 0x90, 0x90, 0x90]);
-        for (preset, size) in [
-            (FsrPreset::Quality, [2560, 1440]),
-            (FsrPreset::Balanced, [2258, 1270]),
-            (FsrPreset::Performance, [1920, 1080]),
-        ] {
-            let code = fsr_4k_code(preset);
-            assert_eq!(code.len(), FFX_SCALE.bytes.len());
-            assert_eq!(&code[0x1a..0x1f], &[0xb8, preset.mode(), 0, 0, 0]);
-            assert_eq!(&code[0x26..0x28], &[0xeb, 0x0a]);
-            assert_eq!(preset.render_size(), size);
-            if preset != FsrPreset::Quality {
-                let disp = i32::from_le_bytes(code[0x36..0x3a].try_into().unwrap());
-                let target = (0x3a_i32 + disp) as usize;
-                let scale = f32::from_le_bytes(code[target..target + 4].try_into().unwrap());
-                assert_eq!([3840.0, 2160.0].map(|w| (w * scale) as u32), size);
-            }
-        }
     }
 
     #[cfg(windows)]

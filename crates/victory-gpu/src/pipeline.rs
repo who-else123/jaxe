@@ -58,6 +58,8 @@ pub(crate) struct ComputeHead {
 /// same bytes.
 pub(crate) struct Shader {
     pub(crate) stage: &'static str,
+    /// Full BLAKE3 content hash (avoids re-hashing container bytes in `known` / `translate_linked`).
+    pub(crate) full_hash: [u8; 32],
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
     container: Vec<u8>,
@@ -115,6 +117,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
             Arc::new(Shader {
                 stage,
+                full_hash: *full.as_bytes(),
                 hash: full.to_hex()[..16].to_owned(),
                 container: bytes.to_vec(),
                 #[cfg(windows)]
@@ -202,6 +205,108 @@ impl Shader {
         let part = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC))?;
         victory_shader::native_programs(part.data).ok()
     }
+
+    #[cfg(windows)]
+    fn from_translated(source: &Shader, translated: Translated) -> Arc<Shader> {
+        let cell = OnceLock::new();
+        let _ = cell.set(Some(translated));
+        Arc::new(Shader {
+            stage: source.stage,
+            full_hash: source.full_hash,
+            hash: source.hash.clone(),
+            container: source.container.clone(),
+            ambient: source.ambient,
+            probe: source.probe,
+            translated: cell,
+        })
+    }
+}
+
+#[cfg(windows)]
+struct LinkedPair {
+    mesh: Arc<Shader>,
+    pixel: Option<Arc<Shader>>,
+}
+
+#[cfg(windows)]
+type LinkedKey = ([u8; 32], Option<[u8; 32]>);
+
+/// Re-translates a mesh shader together with its paired pixel shader (if any)
+/// so arbitrary mesh outputs unread by the pixel shader are pruned under
+/// D3D12's 32 KiB mesh output limit (`victory_shader::emit::MESH_OUTPUT_LIMIT`).
+#[cfg(windows)]
+pub(crate) fn translate_linked(
+    ms: &Shader,
+    ps: Option<&Shader>,
+) -> Option<(Arc<Shader>, Option<Arc<Shader>>)> {
+    static LINKED: Mutex<Option<HashMap<LinkedKey, Option<LinkedPair>>>> = Mutex::new(None);
+    let key: LinkedKey = (ms.full_hash, ps.map(|p| p.full_hash));
+    if let Some(hit) = LINKED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(&key))
+    {
+        return hit
+            .as_ref()
+            .map(|pair| (pair.mesh.clone(), pair.pixel.clone()));
+    }
+    let clone_meta = |orig: &Translated, host: victory_shader::emit::HostShader| {
+        let tables = crate::draw::TablePlan::new(&orig.used, &host.root_indexed_views);
+        Translated {
+            host,
+            threads: orig.threads,
+            used: orig.used.clone(),
+            tables,
+            stores: orig.stores,
+            stores_by_address: orig.stores_by_address,
+            picks: std::sync::atomic::AtomicU8::new(
+                orig.picks.load(std::sync::atomic::Ordering::Relaxed),
+            ),
+        }
+    };
+    let result = match victory_shader::emit::translate_linked(
+        &ms.container,
+        ps.map(|p| p.container.as_slice()),
+    ) {
+        Ok((ms_host, ps_host)) => {
+            let ms_bytes = victory_shader::emit::mesh_output_bytes(&ms_host.dxil);
+            let ms_orig = ms.translated()?;
+            let mesh = Shader::from_translated(ms, clone_meta(ms_orig, ms_host));
+            let pixel = match (ps, ps_host) {
+                (Some(p), Some(host)) => {
+                    let ps_orig = p.translated()?;
+                    Some(Shader::from_translated(p, clone_meta(ps_orig, host)))
+                }
+                _ => None,
+            };
+            tracing::info!(
+                mesh = %ms.hash,
+                pixel = ps.map_or("none", |p| p.hash.as_str()),
+                bytes = ms_bytes,
+                "mesh and pixel linked under 32 KiB output budget"
+            );
+            Some(LinkedPair { mesh, pixel })
+        }
+        Err(e) => {
+            tracing::warn!(
+                mesh = %ms.hash,
+                pixel = ps.map_or("none", |p| p.hash.as_str()),
+                error = %e,
+                "linked mesh/pixel translation failed; the pipeline is refused"
+            );
+            None
+        }
+    };
+    let out = result
+        .as_ref()
+        .map(|pair| (pair.mesh.clone(), pair.pixel.clone()));
+    LINKED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashMap::new)
+        .insert(key, result);
+    out
 }
 
 #[cfg(windows)]
@@ -414,27 +519,40 @@ fn stores_by_address(program: &victory_shader::NativeProgram) -> bool {
     })
 }
 
+/// Sentinel value for [`Pipeline::cached_host`] indicating the pipeline
+/// permanently has no host pipeline (lock-free negative cache).
+#[cfg(windows)]
+const HOST_NEGATIVE: usize = 1;
+
 #[repr(C)]
 struct Pipeline {
     object: Object,
     packet: [u32; 8],
-    /// Each used stage's container.
-    shaders: Vec<Arc<Shader>>,
+    /// Fast lock-free host pipeline pointer cache on the first cache line:
+    /// `0` = pending, `1` = negative cache (permanently none), `> 1` = `*const host::HostPipeline`.
+    #[cfg(windows)]
+    cached_host: std::sync::atomic::AtomicUsize,
+    /// Precomputed at creation: matches `VICTORY_SKIP_PIPELINES`.
+    #[cfg(windows)]
+    skipped: bool,
+    /// One of the ray-tracing structure builder's ([`Builder`]).
+    #[cfg(windows)]
+    builder: bool,
     /// Whether a list has bound it yet (its shaders are logged then).
     bound: std::sync::atomic::AtomicBool,
+    /// Each used stage's container.
+    shaders: Vec<Arc<Shader>>,
     /// What its host pipeline is made from, and the host pipeline once made
     /// (by a worker: the title may release the pipeline meanwhile).
     #[cfg(windows)]
     host: Arc<make::Pending>,
-    /// One of the ray-tracing structure builder's ([`Builder`]).
-    #[cfg(windows)]
-    builder: bool,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
 /// Stage names, in description order.
 const GRAPHICS_STAGES: [&str; 5] = ["vertex", "pixel", "domain", "hull", "geometry"];
 
+#[inline]
 fn pipeline<'a>(this: This) -> &'a Pipeline {
     // SAFETY: the title passes one of our pipelines.
     unsafe { &*this.cast::<Pipeline>() }
@@ -447,7 +565,9 @@ pub(crate) fn bound(this: This) {
         return;
     }
     let p = pipeline(this);
-    if p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
+    if p.bound.load(std::sync::atomic::Ordering::Relaxed)
+        || p.bound.swap(true, std::sync::atomic::Ordering::Relaxed)
+    {
         return;
     }
     let frame = crate::frame::current();
@@ -459,12 +579,45 @@ pub(crate) fn bound(this: This) {
 /// The host pipeline of a title pipeline; `None` if one of its shaders does
 /// not translate, the host refuses it, or it is still being made (its first
 /// use starts that, see [`make`]).
+///
+/// Uses a lock-free inline positive + negative pointer cache on [`Pipeline`]
+/// so steady-state draws (~4,500/frame) and permanently dropped draws
+/// (~270/frame) resolve with a single atomic load and zero pointer chasing.
 #[cfg(windows)]
+#[inline]
 pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     if this.is_null() {
         return None;
     }
-    make::ready(&pipeline(this).host)
+    let p = pipeline(this);
+    let cached = p.cached_host.load(std::sync::atomic::Ordering::Acquire);
+    if cached > HOST_NEGATIVE {
+        // SAFETY: `p.host` (`Arc<make::Pending>`) owns the `OnceLock<Option<HostPipeline>>`
+        // for the entire lifetime of `Pipeline`, and its address is immutable once set.
+        return Some(unsafe { &*(cached as *const host::HostPipeline) });
+    }
+    if cached == HOST_NEGATIVE {
+        return None;
+    }
+    host_pipeline_slow(p)
+}
+
+#[cfg(windows)]
+#[cold]
+fn host_pipeline_slow(p: &Pipeline) -> Option<&host::HostPipeline> {
+    match make::ready_state(&p.host) {
+        make::ReadyState::Ready(hp) => {
+            p.cached_host
+                .store(std::ptr::from_ref(hp) as usize, std::sync::atomic::Ordering::Release);
+            Some(hp)
+        }
+        make::ReadyState::Failed => {
+            p.cached_host
+                .store(HOST_NEGATIVE, std::sync::atomic::Ordering::Release);
+            None
+        }
+        make::ReadyState::Pending => None,
+    }
 }
 
 /// Host pipelines queued and not made yet.
@@ -473,14 +626,35 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
-/// Draws and dispatches dropped since the last [`take_drops`], keyed by
-/// pipeline pointer (or synthetic reason key with the high bit set) so repeat
-/// drops on the hot path do zero string allocation or formatting.
+/// Whether dropped draws/dispatches are tallied by reason (`VICTORY_DROP_LOG=1`
+/// in release builds; always on with `diagnostics`).
 #[cfg(windows)]
-static DROPS: Mutex<Option<HashMap<usize, (u64, String)>>> = Mutex::new(None);
+#[inline]
+pub(crate) fn drop_log_on() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        true
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_DROP_LOG").is_some_and(|v| v != "0"))
+    }
+}
+
+/// Draws and dispatches dropped since the last [`take_drops`], by reason.
+#[cfg(windows)]
+static DROPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
+
+/// Lock-free fast counter for the dominant RT-off drop reason (~2,000/frame across
+/// parallel recording threads), avoiding `String` allocs and global `DROPS` lock contention.
+#[cfg(windows)]
+static DROPS_RT_OFF: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(windows)]
+const RT_OFF_REASON: &str = "a stage of the ray-tracing structure builder, which is off";
 
 /// Shader hashes as printed in the pipeline diagnostics.
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 fn parse_skip_hashes(value: &str) -> Vec<String> {
     value
         .split(',')
@@ -500,8 +674,8 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
         .collect()
 }
 
-#[cfg(all(windows, feature = "diagnostics"))]
-fn skipped_shader(p: &Pipeline) -> Option<&str> {
+#[cfg(windows)]
+fn skipped_shader_in(shaders: &[Arc<Shader>]) -> Option<&str> {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     let hashes = HASHES.get_or_init(|| {
         let value = std::env::var("VICTORY_SKIP_PIPELINES").unwrap_or_default();
@@ -510,86 +684,83 @@ fn skipped_shader(p: &Pipeline) -> Option<&str> {
     if hashes.is_empty() {
         return None;
     }
-    p.shaders
+    shaders
         .iter()
         .find(|shader| hashes.contains(&shader.hash))
         .map(|shader| shader.hash.as_str())
 }
 
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
+fn skipped_shader(p: &Pipeline) -> Option<&str> {
+    if !p.skipped {
+        return None;
+    }
+    skipped_shader_in(&p.shaders)
+}
+
+#[cfg(windows)]
+#[inline]
 pub(crate) fn is_skipped(this: This) -> bool {
-    !this.is_null() && skipped_shader(pipeline(this)).is_some()
+    !this.is_null() && pipeline(this).skipped
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
 /// for want of a host pipeline.
 #[cfg(windows)]
 pub(crate) fn note_drop(this: This) {
-    let key = this as usize;
-    let mut drops = DROPS.lock().unwrap_or_else(|e| e.into_inner());
-    let map = drops.get_or_insert_with(HashMap::new);
-    if let Some((count, _)) = map.get_mut(&key) {
-        *count += 1;
+    if !drop_log_on() {
         return;
     }
     let why = if this.is_null() {
-        Some("no_pipeline_set".to_owned())
+        Some("no pipeline set".to_owned())
     } else {
         let p = pipeline(this);
-        #[cfg(feature = "diagnostics")]
-        let skipped = skipped_shader(p).map(|hash| format!("skipped shader {hash}"));
-        #[cfg(not(feature = "diagnostics"))]
-        let skipped: Option<String> = None;
-        skipped.or_else(|| make::missing(&p.host))
+        skipped_shader(p)
+            .map(|hash| format!("skipped shader {hash}"))
+            .or_else(|| make::missing(&p.host))
     };
     if let Some(why) = why {
-        #[cfg(feature = "diagnostics")]
-        crate::capture::op(0, || format!("DROPPED {why}"));
-        map.insert(key, (1, why));
+        note_why(why);
     }
 }
 
-/// Counts a draw or dispatch dropped for `why`, keyed by a fixed `key` so the
-/// closure only runs on the first drop of that category since [`take_drops`].
+/// Counts a draw or dispatch dropped for `why`.
 #[cfg(windows)]
-pub(crate) fn note_why_key(key: usize, why: impl FnOnce() -> String) {
-    let synth = key | (1usize << (usize::BITS - 1));
-    let mut drops = DROPS.lock().unwrap_or_else(|e| e.into_inner());
-    let map = drops.get_or_insert_with(HashMap::new);
-    if let Some((count, _)) = map.get_mut(&synth) {
-        *count += 1;
+pub(crate) fn note_why(why: String) {
+    if !drop_log_on() {
         return;
     }
-    let text = why();
     #[cfg(feature = "diagnostics")]
-    crate::capture::op(0, || format!("DROPPED {text}"));
-    map.insert(synth, (1, text));
-}
-
-/// Counts a draw or dispatch dropped for `why` (legacy String-keyed helper).
-#[cfg(all(windows, feature = "diagnostics"))]
-#[allow(dead_code)]
-pub(crate) fn note_why(why: String) {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in why.as_bytes() {
-        h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+    crate::capture::op(0, || format!("DROPPED {why}"));
+    if why == RT_OFF_REASON {
+        DROPS_RT_OFF.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return;
     }
-    note_why_key(h as usize, || why);
+    let mut drops = DROPS.lock().unwrap_or_else(|e| e.into_inner());
+    *drops.get_or_insert_with(HashMap::new).entry(why).or_default() += 1;
 }
 
-/// The drops counted since the last call, merged by reason text, most first.
+/// The drops counted since the last call, most first.
 #[cfg(windows)]
 pub(crate) fn take_drops() -> Vec<(String, u64)> {
-    let drops = DROPS.lock().unwrap_or_else(|e| e.into_inner()).take();
-    let mut merged: HashMap<String, u64> = HashMap::new();
-    for (_, (n, why)) in drops.into_iter().flatten() {
-        *merged.entry(why).or_default() += n;
+    if !drop_log_on() {
+        return Vec::new();
     }
-    let mut out: Vec<(String, u64)> = merged.into_iter().collect();
-    // Frame reports only show the top N reasons. Keep ties ordered so
+    let rt_off = DROPS_RT_OFF.swap(0, std::sync::atomic::Ordering::Relaxed);
+    let mut drops: Vec<(String, u64)> = DROPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .into_iter()
+        .flatten()
+        .collect();
+    if rt_off > 0 {
+        drops.push((RT_OFF_REASON.to_owned(), rt_off));
+    }
+    // Frame reports only show the first 40 reasons. Keep ties ordered so
     // a HashMap iteration order change cannot change which reasons appear.
-    out.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    out
+    drops.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    drops
 }
 
 /// The stage's container, if it has one.
@@ -611,11 +782,33 @@ fn hand_out(
 ) -> HRESULT {
     tracing::trace!(?shaders, "pipeline state");
     #[cfg(windows)]
+    let skipped = skipped_shader_in(&shaders).is_some();
+    #[cfg(windows)]
+    let refused_reason = if skipped {
+        None
+    } else if shaders.is_empty() {
+        Some("no vertex or mesh shader")
+    } else {
+        host::static_refusal(&shaders, graphics.as_deref())
+    };
+    #[cfg(windows)]
     let host = Arc::new(make::Pending::new(shaders.clone(), graphics));
     #[cfg(windows)]
-    known::note(host.key(), &shaders, host.graphics.as_deref());
+    known::note(host.key_bytes(), &shaders, host.graphics.as_deref());
     #[cfg(windows)]
-    make::early(&host);
+    let initial_cache = if skipped {
+        host.mark_failed();
+        HOST_NEGATIVE
+    } else if let Some(reason) = refused_reason {
+        if !shaders.is_empty() {
+            host::refuse(reason, &shaders);
+        }
+        host.mark_failed();
+        HOST_NEGATIVE
+    } else {
+        make::early(&host);
+        0
+    };
     #[cfg(windows)]
     let builder = of_builder(&shaders);
     #[cfg(windows)]
@@ -629,11 +822,15 @@ fn hand_out(
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
         #[cfg(windows)]
-        host,
+        cached_host: std::sync::atomic::AtomicUsize::new(initial_cache),
+        #[cfg(windows)]
+        skipped,
         #[cfg(windows)]
         builder,
-        shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
+        shaders,
+        #[cfg(windows)]
+        host,
     });
     object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out)
 }
@@ -807,6 +1004,8 @@ pub mod known;
 mod library;
 #[cfg(windows)]
 mod make;
+#[cfg(windows)]
+pub(crate) mod sampler_order;
 
 /// Lets the pipeline library's mapped file go from memory when no pipeline
 /// has loaded for a while (`library::trim`); called by the host's sweep.
@@ -952,6 +1151,52 @@ mod tests {
                 (g.targets.NumRenderTargets, g.targets.RTFormats[0].0),
                 (1, 28)
             );
+            // Streamed key formatting matches `GraphicsState::describe()` byte-for-byte.
+            let mut streamed = String::new();
+            g.write_description(&mut streamed);
+            assert_eq!(streamed, g.describe());
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn statically_refused_pipeline_populates_lock_free_negative_cache() {
+        let (vs, ps) = ([1u8, 2, 3], [4u8; 5]);
+        let none = || Bytecode {
+            code: std::ptr::null(),
+            size: 0,
+        };
+        let desc = GraphicsHead {
+            root: std::ptr::null(),
+            stages: [
+                Bytecode {
+                    code: vs.as_ptr(),
+                    size: vs.len(),
+                },
+                Bytecode {
+                    code: ps.as_ptr(),
+                    size: ps.len(),
+                },
+                none(),
+                none(),
+                none(),
+            ],
+        };
+        let mut p = std::ptr::null();
+        assert_eq!(
+            create_graphics(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut p),
+            S_OK
+        );
+        // Plain graphics pipelines (no GraphicsState) immediately populate the
+        // lock-free negative cache without waking workers.
+        assert_eq!(
+            pipeline(p)
+                .cached_host
+                .load(std::sync::atomic::Ordering::Acquire),
+            HOST_NEGATIVE
+        );
+        assert!(host_pipeline(p).is_none());
+        assert!(host_pipeline(std::ptr::null()).is_none());
+        assert!(!is_skipped(p));
     }
 }

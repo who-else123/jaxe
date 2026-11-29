@@ -15,6 +15,9 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
+#[cfg(all(test, windows))]
+mod agility;
+mod tally;
 #[cfg(windows)]
 mod ambient;
 #[cfg(windows)]
@@ -28,6 +31,9 @@ mod capture;
 #[cfg(windows)]
 mod compose;
 pub mod console;
+mod wc;
+#[cfg(windows)]
+mod census;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -68,6 +74,8 @@ pub mod object;
 pub mod pipeline;
 #[cfg(windows)]
 mod picked;
+#[cfg(windows)]
+pub(crate) mod phase2_prof;
 #[cfg(windows)]
 mod pool;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -110,14 +118,10 @@ mod upload;
 #[cfg(windows)]
 mod watch;
 #[cfg(windows)]
-mod wcskip;
-#[cfg(windows)]
 mod texback;
 
 #[cfg(windows)]
-pub use host::on_failure;
-#[cfg(windows)]
-pub use wcskip::title_memory_reserved;
+pub use host::{on_failure, world_entered};
 
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
 /// off while the title runs (`ab`).
@@ -138,9 +142,10 @@ pub fn frames_begun() -> u64 {
 }
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
+pub use wc::title_memory_protection;
 #[cfg(windows)]
 pub use watch::{
     kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,
     title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_written,
-    writing as kernel_will_write,
+    writing as kernel_will_write, writing_with_aliases as kernel_wrote_plain,
 };

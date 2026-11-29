@@ -77,8 +77,12 @@ try {
     $ram = [math]::Round($os.TotalVisibleMemorySize / 1MB)
     $commit = [math]::Round($os.TotalVirtualMemorySize / 1MB)
     Info "RAM: $ram GB, commit limit $commit GB"
-    if ($ram -lt 30) { Warn "Less than 32 GB RAM: expect more stutter. 32 GB is recommended." }
-    if ($commit -lt 48) { Warn "Commit limit under 48 GB: set the Windows pagefile to 'System managed' on an SSD with 30+ GB free." }
+    if ($ram -lt 30) { Warn "Less than 32 GB RAM: the launchers use smaller memory budgets automatically. The game still needs ~28 GB, so the Windows pagefile carries the rest." }
+    if ($commit -lt 40) {
+        Warn "Your RAM + pagefile ($commit GB) is too small: the game will crash when it runs out."
+        Warn "FIX: Win+R -> sysdm.cpl -> Advanced -> Performance Settings -> Advanced -> Virtual memory -> Change ->"
+        Warn "     tick 'Automatically manage' (or set 32768 MB on an SSD), OK, then restart the PC."
+    }
 } catch {}
 if (-not (Test-Path (Join-Path $env:SystemRoot "System32\vcruntime140.dll"))) {
     Warn "Microsoft Visual C++ 2015-2022 x64 runtime is missing: install https://aka.ms/vs/17/release/vc_redist.x64.exe"
@@ -91,6 +95,8 @@ $FfxDir = Join-Path $GameDir "fidelityfx-sdk"
 $Work = Join-Path $GameDir "_victory-logs"
 foreach ($d in @($VicDir, $FfxDir, $Work)) { New-Item -ItemType Directory -Force -Path $d | Out-Null }
 Copy-Item $Exe (Join-Path $VicDir "victory.exe") -Force
+foreach ($t in @("victory-autotune.ps1", "victory-graphics.ps1")) { Copy-Item (Join-Path $Payload $t) (Join-Path $VicDir $t) -Force }
+Copy-Item (Join-Path $Payload "controls") (Join-Path $VicDir "controls") -Recurse -Force
 Get-ChildItem $Ffx -Filter *.dll | Copy-Item -Destination $FfxDir -Force
 Ok "Installed victory-amd\victory.exe and fidelityfx-sdk\ (AMD FidelityFX SDK 2.x DLLs)"
 $Seed = Join-Path $Payload "cache-seed\early-pipelines.txt"
@@ -130,10 +136,10 @@ set VICTORY_THIN=1
 set VICTORY_LATE_WAIT_LISTS=256
 set VICTORY_JOIN_PARTS=8
 set VICTORY_UPLOAD_AHEAD=1
+set VICTORY_FILL_TITLE=2
 set VICTORY_PORT_CONSTANTS=1
 set VICTORY_PORT_ALL=1
 set VICTORY_WINDOW_KB=512
-set VICTORY_CARD_BUFFERS_MIN_MB=1
 set VICTORY_PORT_GUARD=1
 set VICTORY_PORT_JOURNAL=1
 set "VICTORY_FIDELITYFX_DIR=%GAME_DIR%\fidelityfx-sdk"
@@ -141,6 +147,12 @@ set VICTORY_FRAME_INTERVAL_MS=33.333
 set VICTORY_FPS_CAP=30
 set VICTORY_PIPELINE_WAIT_MS=50
 set VICTORY_PC_CONTROLS=1
+set VICTORY_KEYBOARD_EVENTS=1
+set VICTORY_NATIVE_INPUT=1
+set "VICTORY_NATIVE_KEYS=%GAME_DIR%\victory-amd\controls\data\native-keys.txt"
+for /f "usebackq delims=" %%L in (`powershell -NoProfile -ExecutionPolicy Bypass -File "%GAME_DIR%\victory-amd\victory-autotune.ps1"`) do %%L
+if exist "%GAME_DIR%\_victory-logs\display-settings.cmd" call "%GAME_DIR%\_victory-logs\display-settings.cmd"
+if defined VICTORY_GRAPHICS powershell -NoProfile -ExecutionPolicy Bypass -File "%GAME_DIR%\victory-amd\victory-graphics.ps1" -Preset %VICTORY_GRAPHICS%
 '@
 
 function Launcher([string]$title, [string]$extra, [string]$log) {
@@ -167,6 +179,8 @@ if ($Arch -eq "rdna4") {
     $files["Play (FSR + Frame Gen 3).cmd"] = Launcher "FSR + Frame Gen 3" "set VICTORY_FSR_4K=performance`r`nset VICTORY_FIDELITYFX_FRAMEGEN=1" "run-fg3.log"
     $files["Play (MAX GRAPHICS - FSR Quality).cmd"] = Launcher "MAX GRAPHICS - FSR Quality" "set VICTORY_FSR_4K=quality`r`nset VICTORY_AMBIENT_AIR=1.5" "run-maxgfx.log"
 }
+$files["Change Display Settings.cmd"] = [IO.File]::ReadAllText((Join-Path $Payload "Change Display Settings.cmd"))
+$files["Change Controls (Keyboard and Mouse).cmd"] = "@echo off`r`npowershell -NoProfile -ExecutionPolicy Bypass -STA -File `"%~dp0victory-amd\controls\Controls.ps1`"`r`n"
 $files["Pre-Compile Shaders (run once).cmd"] = @'
 @echo off
 set "GAME_DIR=%~dp0"

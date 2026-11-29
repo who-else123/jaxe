@@ -12,18 +12,27 @@
 //! title's world-space camera from its velocity pass when it matches the
 //! current upscale.
 //!
-//! shortcut: an RGBA8 swap chain only; no HUD-less colour, so the UI is
-//! interpolated with the scene.
+//! HUD-less colour (`VICTORY_FRAMEGEN_HUDLESS`, on by default): copies the
+//! title's base scene plane (before two-plane UI compositing and the F3
+//! overlay) into a small ring of RGBA8 textures and passes it to FSR's
+//! `Configure.hudless` so subtitles, HUD, and F3 stats are extracted cleanly
+//! without interpolation ghosting.
 
 use std::ffi::{CStr, c_void};
 use std::path::Path;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Foundation::HWND;
-use windows::Win32::Graphics::Direct3D12::{ID3D12CommandQueue, ID3D12Device, D3D12_RESOURCE_BARRIER};
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_BARRIER,
+    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE,
+    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
+    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATES,
+    D3D12_TEXTURE_LAYOUT_UNKNOWN, ID3D12CommandQueue, ID3D12Device, ID3D12Resource,
+};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{DXGI_SWAP_CHAIN_DESC1, IDXGIFactory2, IDXGISwapChain3, IDXGISwapChain4};
 use windows::core::Interface;
 
@@ -233,6 +242,32 @@ struct Providers {
 }
 
 static API: OnceLock<Api> = OnceLock::new();
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Whether frame generation is actively doubling frames on the presenter right now.
+pub(crate) fn active() -> bool {
+    ACTIVE.load(Ordering::Relaxed)
+}
+
+/// Frames generated in all, for the F3 overlay.
+static TOTAL_GENERATED: AtomicU64 = AtomicU64::new(0);
+
+/// For the F3 overlay: (frame generation version while it is doubling frames, 0 when not;
+/// frames generated in all).
+pub(crate) fn hud_status() -> (u8, u64) {
+    let version = if ml_enabled() { 4 } else { 3 };
+    (if active() { version } else { 0 }, TOTAL_GENERATED.load(Ordering::Relaxed))
+}
+
+/// For the F3 overlay: the frame generation loaded (3 analytical, 4 ML), 0
+/// when none is.
+pub(crate) fn loaded_version() -> u8 {
+    match api() {
+        Some(api) if api.legacy_providers.is_none() => 4,
+        Some(_) => 3,
+        None => 0,
+    }
+}
 
 /// A provider for an effect. A null device enumerates the SDK's built-in
 /// providers. The actual DX12 device also exposes its driver providers.
@@ -420,16 +455,6 @@ struct Generator {
     error: AtomicU32,
 }
 
-/// Total interpolated frames generated across presenters (for the HUD).
-static TOTAL_GENERATED: AtomicU64 = AtomicU64::new(0);
-/// Currently armed frame-generation mode: `0` off/disarmed, `3` FG 3.x, `4` FG 4.0.2 ML.
-static ACTIVE_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
-/// Live frame-generation status for the HUD: `(armed_mode, total_generated)`.
-pub(crate) fn hud_status() -> (u8, u64) {
-    (ACTIVE_MODE.load(Ordering::Relaxed), TOTAL_GENERATED.load(Ordering::Relaxed))
-}
-
 /// The proxy's call during Present: generate the frames.
 unsafe extern "C" fn generate(desc: *mut Generate, user: *mut c_void) -> u32 {
     // SAFETY: the configured callback gets our boxed generator and a live
@@ -449,6 +474,16 @@ unsafe extern "C" fn generate(desc: *mut Generate, user: *mut c_void) -> u32 {
     code
 }
 
+/// Whether HUD-less scene capture is passed to FidelityFX Frame Generation
+/// (`VICTORY_FRAMEGEN_HUDLESS=0` disables it for A/B comparison).
+fn hudless_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FRAMEGEN_HUDLESS").is_none_or(|v| v != "0"))
+}
+
+/// Number of dedicated HUD-less ring slots (covers triple-buffered in-flight presents).
+const HUDLESS_SLOTS: usize = 3;
+
 /// Frame generation for one presenter: the proxy swap chain's context and
 /// the generator for the current sizes.
 pub(crate) struct Presentation {
@@ -463,7 +498,21 @@ pub(crate) struct Presentation {
     last_frame: u64,
     base_presents: u32,
     logged: bool,
+    last_logged_gen: u64,
+    first_gen_at: Option<std::time::Instant>,
     missing_camera_warning: camera::MissingCameraWarning,
+    hudless_ring: Vec<(ID3D12Resource, D3D12_RESOURCE_STATES)>,
+    hudless_size: [u32; 2],
+    hudless_slot: usize,
+    hudless_disabled: bool,
+}
+
+impl Drop for Presentation {
+    fn drop(&mut self) {
+        for (tex, _) in self.hudless_ring.drain(..) {
+            crate::host::retire_resource(tex);
+        }
+    }
 }
 
 impl Presentation {
@@ -525,8 +574,132 @@ impl Presentation {
         tracing::info!(provider = proxy_provider, "FidelityFX frame generation: proxy swap chain");
         Some((
             swap_chain,
-            Self { api, generator_provider: providers.generator, proxy, generator: None, key: None, armed: false, next_id: 0, continuous: 0, last_frame: 0, base_presents: 0, logged: false, missing_camera_warning: camera::MissingCameraWarning::default() },
+            Self {
+                api,
+                generator_provider: providers.generator,
+                proxy,
+                generator: None,
+                key: None,
+                armed: false,
+                next_id: 0,
+                continuous: 0,
+                last_frame: 0,
+                base_presents: 0,
+                logged: false,
+                last_logged_gen: 0,
+                first_gen_at: None,
+                missing_camera_warning: camera::MissingCameraWarning::default(),
+                hudless_ring: Vec::new(),
+                hudless_size: [0, 0],
+                hudless_slot: 0,
+                hudless_disabled: false,
+            },
         ))
+    }
+
+    /// Copies the HUD-less base scene `source` (clean of two-plane UI overlay
+    /// and F3 HUD) into a dedicated ring texture in `NON_PIXEL_SHADER_RESOURCE`
+    /// state so FSR 3.1.6 can extract UI cleanly without warping subtitles/HUD.
+    pub(crate) fn capture_hudless(
+        &mut self,
+        device: &ID3D12Device,
+        copy: &HostList,
+        source: &ID3D12Resource,
+        source_state: D3D12_RESOURCE_STATES,
+        display: [u32; 2],
+    ) -> Option<ID3D12Resource> {
+        if self.hudless_disabled || !hudless_enabled() || display[0] == 0 || display[1] == 0 {
+            return None;
+        }
+        // SAFETY: live source texture.
+        let src_desc = unsafe { source.GetDesc() };
+        // Must match RGBA8 family (27..=32) and display dimensions for exact CopyResource.
+        if !matches!(src_desc.Format.0, 27..=32)
+            || src_desc.Width as u32 != display[0]
+            || src_desc.Height != display[1]
+        {
+            return None;
+        }
+        if self.hudless_ring.is_empty() || self.hudless_size != display {
+            for (old, _) in self.hudless_ring.drain(..) {
+                crate::host::retire_resource(old);
+            }
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_DEFAULT,
+                ..Default::default()
+            };
+            let tex_desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: u64::from(display[0]),
+                Height: display[1],
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                Flags: D3D12_RESOURCE_FLAG_NONE,
+                ..Default::default()
+            };
+            let mut ring = Vec::with_capacity(HUDLESS_SLOTS);
+            for _ in 0..HUDLESS_SLOTS {
+                let mut res: Option<ID3D12Resource> = None;
+                // SAFETY: plain committed RGBA8 texture on DEFAULT heap.
+                let ok = unsafe {
+                    device.CreateCommittedResource(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &tex_desc,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut res,
+                    )
+                };
+                match ok.ok().and(res) {
+                    Some(tex) => ring.push((tex, D3D12_RESOURCE_STATE_COMMON)),
+                    None => {
+                        for (old, _) in ring {
+                            crate::host::retire_resource(old);
+                        }
+                        let screen = display;
+                        tracing::warn!(?screen, "FidelityFX frame generation: could not allocate HUD-less ring; continuing without HUD-less");
+                        return None;
+                    }
+                }
+            }
+            self.hudless_ring = ring;
+            self.hudless_size = display;
+            self.hudless_slot = 0;
+        }
+        let slot = self.hudless_slot;
+        self.hudless_slot = (self.hudless_slot + 1) % self.hudless_ring.len();
+        let (dst, dst_state) = &mut self.hudless_ring[slot];
+        let mut pre = Vec::with_capacity(2);
+        if source_state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+            pre.push(crate::host::transition(source, source_state, D3D12_RESOURCE_STATE_COPY_SOURCE));
+        }
+        if *dst_state != D3D12_RESOURCE_STATE_COPY_DEST {
+            pre.push(crate::host::transition(dst, *dst_state, D3D12_RESOURCE_STATE_COPY_DEST));
+        }
+        // SAFETY: open command list and live resources.
+        unsafe {
+            if !pre.is_empty() {
+                copy.list.ResourceBarrier(&pre);
+            }
+            copy.list.CopyResource(&*dst, source);
+            let mut post = Vec::with_capacity(2);
+            if source_state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+                post.push(crate::host::transition(source, D3D12_RESOURCE_STATE_COPY_SOURCE, source_state));
+            }
+            post.push(crate::host::transition(
+                dst,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            ));
+            copy.list.ResourceBarrier(&post);
+        }
+        *dst_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        copy.keep(dst);
+        Some(dst.clone())
     }
 
     /// Frame generation off for the coming presents (another size, or no
@@ -536,17 +709,18 @@ impl Presentation {
             return;
         }
         if let Some(g) = &self.generator {
-            let code = g.context.configure(&mut self.config(chain, false, [0; 2]));
+            let empty = Resource { resource: null_mut(), description: [0; 8], state: 0 };
+            let code = g.context.configure(&mut self.config(chain, false, [0; 2], empty));
             if code != OK {
                 tracing::warn!(code, "FidelityFX frame generation: not switched off");
             }
         }
         let _ = self.proxy.dispatch(&mut header(SWAPCHAIN_WAIT));
         self.armed = false;
-        ACTIVE_MODE.store(0, Ordering::Relaxed);
+        ACTIVE.store(false, Ordering::Relaxed);
     }
 
-    fn config(&self, chain: &IDXGISwapChain3, armed: bool, display: [u32; 2]) -> Configure {
+    fn config(&self, chain: &IDXGISwapChain3, armed: bool, display: [u32; 2], hudless: Resource) -> Configure {
         let generator = self.generator.as_deref().filter(|_| armed);
         Configure {
             header: header(CONFIGURE),
@@ -557,7 +731,7 @@ impl Presentation {
             generate_user: generator.map_or(null_mut(), |g| std::ptr::from_ref(g).cast_mut().cast()),
             enabled: armed,
             allow_async: false,
-            hudless: Resource { resource: null_mut(), description: [0; 8], state: 0 },
+            hudless,
             flags: 0,
             only_generated: false,
             rect: [0, 0, display[0] as i32, display[1] as i32],
@@ -576,6 +750,7 @@ impl Presentation {
         list: &HostList,
         display: [u32; 2],
         frame: u64,
+        hudless: Option<&ID3D12Resource>,
     ) -> bool {
         if ml_enabled() {
             camera::clear();
@@ -606,7 +781,27 @@ impl Presentation {
             self.renew(chain, device, key);
         }
         let Some(g) = &self.generator else { return false };
-        let code = g.context.configure(&mut self.config(chain, true, display));
+        let empty = Resource { resource: null_mut(), description: [0; 8], state: 0 };
+        let mut hudless_active = false;
+        let hudless_res = match hudless.filter(|_| !self.hudless_disabled) {
+            Some(tex) => {
+                hudless_active = true;
+                Resource {
+                    resource: tex.as_raw(),
+                    // [type=TEXTURE2D(2), format=RGBA8_UNORM(10), w, h, depth=1, mipCount=1, flags=0, usage=READ_ONLY(0)]
+                    description: [2, RGBA8_UNORM, display[0], display[1], 1, 1, 0, 0],
+                    state: FFX_COMPUTE_READ,
+                }
+            }
+            None => empty,
+        };
+        let mut code = g.context.configure(&mut self.config(chain, true, display, hudless_res));
+        if code != OK && hudless_active {
+            tracing::warn!(code, "FidelityFX frame generation: configure with HUD-less failed; retrying without HUD-less");
+            self.hudless_disabled = true;
+            hudless_active = false;
+            code = g.context.configure(&mut self.config(chain, true, display, empty));
+        }
         if code != OK {
             tracing::warn!(code, "FidelityFX frame generation: configure failed");
             self.disable(chain);
@@ -650,10 +845,22 @@ impl Presentation {
         self.last_frame = frame;
         self.next_id += 1;
         self.continuous += u64::from(!reset);
-        ACTIVE_MODE.store(if ml_enabled() { 4 } else { 3 }, Ordering::Relaxed);
-        if self.next_id == 1 {
+        ACTIVE.store(true, Ordering::Relaxed);
+        if self.next_id == 1 || self.next_id == 50 {
             let screen = display;
-            tracing::info!(frame, render = ?input.frame.render, ?screen, camera_pose = ml_enabled(), "FidelityFX frame generation: first upscaled frame's depth and motion given to it");
+            tracing::info!(
+                frame,
+                next_id = self.next_id,
+                render = ?input.frame.render,
+                ?screen,
+                hudless = hudless_active,
+                jitter = ?input.frame.jitter,
+                motion_scale = ?input.frame.motion_scale,
+                frame_time_ms = input.frame.frame_time_ms,
+                flags = format_args!("{flags:#x}"),
+                camera_pose = ml_enabled(),
+                "FidelityFX frame generation: inputs dispatched"
+            );
         }
         true
     }
@@ -665,6 +872,9 @@ impl Presentation {
         self.key = Some(key);
         self.next_id = 0;
         self.continuous = 0;
+        self.logged = false;
+        self.last_logged_gen = 0;
+        self.first_gen_at = None;
         let _ = self.proxy.dispatch(&mut header(SWAPCHAIN_WAIT));
         // SAFETY: the proxy swap chain is live; the presenter serializes us.
         self.base_presents = unsafe { chain.GetLastPresentCount() }.unwrap_or(0);
@@ -699,20 +909,43 @@ impl Presentation {
         if error != OK {
             tracing::warn!(error, "FidelityFX frame generation: generating failed; off");
             self.disable(chain);
-        } else if !self.logged && self.continuous >= 2 && g.generated.load(Ordering::Relaxed) >= 3 {
-            let waited = self.proxy.dispatch(&mut header(SWAPCHAIN_WAIT));
-            // SAFETY: a live proxy swap chain with completed presents.
-            let presents = unsafe { chain.GetLastPresentCount() }.unwrap_or(0).saturating_sub(self.base_presents);
-            tracing::info!(
-                frame,
-                rendered = self.next_id,
-                continuous = self.continuous,
-                generated = g.generated.load(Ordering::Relaxed),
-                presents,
-                waited,
-                "FidelityFX frame generation: generated frames"
-            );
-            self.logged = true;
+        } else {
+            let generated = g.generated.load(Ordering::Relaxed);
+            if generated >= 1 && self.first_gen_at.is_none() {
+                self.first_gen_at = Some(std::time::Instant::now());
+            }
+            if !self.logged && self.continuous >= 2 && generated >= 3 {
+                let waited = self.proxy.dispatch(&mut header(SWAPCHAIN_WAIT));
+                // SAFETY: a live proxy swap chain with completed presents.
+                let presents = unsafe { chain.GetLastPresentCount() }.unwrap_or(0).saturating_sub(self.base_presents);
+                tracing::info!(
+                    frame,
+                    rendered = self.next_id,
+                    continuous = self.continuous,
+                    generated,
+                    presents,
+                    waited,
+                    "FidelityFX frame generation: generated frames"
+                );
+                self.logged = true;
+                self.last_logged_gen = generated;
+            } else if self.logged && generated >= self.last_logged_gen + 100 {
+                // SAFETY: a live proxy swap chain with completed presents.
+                let presents = unsafe { chain.GetLastPresentCount() }.unwrap_or(0).saturating_sub(self.base_presents);
+                let elapsed_s = self.first_gen_at.map_or(0.0, |t| t.elapsed().as_secs_f64());
+                let display_fps = if elapsed_s > 0.1 { presents as f64 / elapsed_s } else { 0.0 };
+                let render_fps = if elapsed_s > 0.1 { self.next_id as f64 / elapsed_s } else { 0.0 };
+                tracing::info!(
+                    frame,
+                    rendered = self.next_id,
+                    generated,
+                    presents,
+                    render_fps = format_args!("{render_fps:.2}"),
+                    display_fps = format_args!("{display_fps:.2}"),
+                    "FidelityFX frame generation: periodic stats"
+                );
+                self.last_logged_gen = generated;
+            }
         }
     }
 }

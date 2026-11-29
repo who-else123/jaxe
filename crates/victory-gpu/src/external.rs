@@ -3,135 +3,59 @@
 //! device, a title texture's host copy in the state the library is told,
 //! and the host list itself.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use windows::Win32::Graphics::Direct3D12::{
     ID3D12Device, ID3D12GraphicsCommandList, ID3D12Resource,
 };
 
-use crate::object::Object;
-
-static HOST_FIDELITYFX: AtomicBool = AtomicBool::new(false);
-
-/// Enables compatibility behavior for a successfully loaded host upscaler.
-pub fn enable_host_fidelityfx() {
-    HOST_FIDELITYFX.store(true, Ordering::Release);
-}
-
-pub(crate) fn host_fidelityfx_enabled() -> bool {
-    HOST_FIDELITYFX.load(Ordering::Acquire)
-}
+use crate::object::This;
 
 /// The host D3D12 device, created on first use; `None` without a host GPU.
 pub fn host_device() -> Option<ID3D12Device> {
     crate::host::host().map(|h| h.device.clone())
 }
 
-/// Outcome of [`run_on_list`].
-pub enum ListRun<R> {
-    /// Executed synchronously on `list` (non-thin list with a host list).
-    Ran(R),
-    /// Enqueued onto a `VICTORY_THIN=1` list to run in exact command-list
-    /// order on its backing host list.
-    Deferred,
-    /// `list` is null, closed, or has neither a host list nor a thin recording.
-    NoList,
-}
+/// The active host list for one synchronous external recording call.
+pub struct Recording<'a>(&'a crate::host::HostList);
 
-/// Runs `f` with the title list `list`: immediately when `list` records
-/// directly onto a host list, or enqueued in exact command-list order onto
-/// its backing host list when `VICTORY_THIN=1` is active.
-pub fn run_on_list<R>(
-    list: *const Object,
-    f: impl FnOnce(*const Object) -> R + Send + 'static,
-) -> ListRun<R> {
-    if list.is_null() {
-        return ListRun::NoList;
+impl Recording<'_> {
+    /// Move a title texture to the state the provider will see. The list
+    /// holds the backing resource through submission.
+    pub fn texture(&self, resource: This, state: u32) -> Option<(ID3D12Resource, u32)> {
+        let texture = crate::resource::host_resource(resource)?.clone();
+        crate::list::ensure_state(self.0, resource, state);
+        let state = crate::host::legal_state(&texture, state);
+        Some((texture, state))
     }
-    if crate::list::host_list(list).is_some() {
-        return ListRun::Ran(f(list));
-    }
-    if crate::list::thin::is_thin(list)
-        && crate::list::thin::enqueue_external(
-            list,
-            Box::new(move |back| {
-                let _ = f(back);
-            }),
-        )
-    {
-        return ListRun::Deferred;
-    }
-    ListRun::NoList
-}
 
-/// Drains queued async submissions (including `VICTORY_THIN=1` translations)
-/// and settles in-flight GPU work so an external host context (such as a
-/// FidelityFX context) can be safely destroyed.
-pub fn drain() {
-    crate::queue::before_sync();
-    crate::host::settle_for_present();
-}
-
-/// A title texture's host copy, moved to the host resource `state` in the
-/// title list `list`, and the state it is in: `state` without the bits the
-/// host copy cannot take (see `host::legal_state`). What the list records
-/// next finds it there and must leave it there. The list holds the texture
-/// until it is reset. `None` for a buffer, or without a host list.
-pub fn host_texture(
-    list: *const Object,
-    resource: *const Object,
-    state: u32,
-) -> Option<(ID3D12Resource, u32)> {
-    let host = crate::list::host_list(list)?;
-    let texture = crate::resource::host_resource(resource)?.clone();
-    // Keep depth textures written via their colour twin coherent before reads,
-    // and mark UAV outputs as host-written.
-    const UNORDERED_ACCESS: u32 = 0x8;
-    if state & UNORDERED_ACCESS != 0 {
-        crate::texture::host_written(resource);
-    } else {
-        host.twin_use(resource, false, false);
-    }
-    crate::list::ensure_state(host, resource, state);
-    let state = crate::host::legal_state(&texture, state);
-    Some((texture, state))
-}
-
-/// Human-readable reason why [`host_texture`] failed or returned a state other
-/// than `wanted` (for diagnostics on error paths).
-pub fn diagnose_host_texture(list: *const Object, resource: *const Object, wanted: u32) -> String {
-    let has_host_list = crate::list::host_list(list).is_some();
-    let thin = crate::list::thin::is_thin(list);
-    match crate::resource::host_resource(resource) {
-        None => format!(
-            "has_host_list={has_host_list} thin={thin} has_host_resource=false wanted={wanted:#x}"
-        ),
-        Some(tex) => {
-            // SAFETY: plain D3D12 descriptor query on a live texture.
-            let d = unsafe { tex.GetDesc() };
-            let legal = crate::host::legal_state(tex, wanted);
-            format!(
-                "has_host_list={has_host_list} thin={thin} {}x{} fmt={} flags={:#x} wanted={wanted:#x} legal={legal:#x}",
-                d.Width, d.Height, d.Format.0, d.Flags.0
-            )
+    /// Prepare aliases, mip uploads and depth twins like a compute SRV.
+    pub fn prepare_input(&self, resource: This) -> Option<()> {
+        let texture = crate::resource::host_resource(resource)?;
+        let aliased = crate::resource::alias_of(resource)
+            .is_some_and(|source| crate::texture::alias(self.0, resource, source));
+        if !aliased && crate::texture::title_written(texture) {
+            crate::texture::upload_from(self.0, resource, 0);
         }
+        self.0.twin_use(resource, false, false);
+        Some(())
     }
-}
 
-/// Runs `f` with the host list behind the title list `list` (open for
-/// recording); `None` without one. What `f` binds (descriptor heaps, root
-/// signatures, pipeline) is replaced before the list's next draw or
-/// dispatch.
-pub fn record<R>(
-    list: *const Object,
-    f: impl FnOnce(&ID3D12GraphicsCommandList) -> R,
-) -> Option<R> {
-    let mut out = None;
-    crate::list::with_state(list, |host, state| {
-        out = Some(f(&host.list));
-        state.host_state_lost();
-    });
-    out
+    /// Access flushes any pending host barriers before the provider runs.
+    pub fn commands(&self) -> &ID3D12GraphicsCommandList {
+        &self.0.list
+    }
+
+    /// At a host upscale recorded here: its depth and motion textures
+    /// (title resources) and constants feed frame generation for the next
+    /// present, once this list has run. Nothing when it is off.
+    pub fn frame_generation_inputs(&self, depth: This, motion: This, frame: FrameInputs) {
+        if !crate::framegen::enabled() {
+            return;
+        }
+        let (Some(depth), Some(motion)) = (crate::resource::host_copy(depth), crate::resource::host_copy(motion)) else {
+            return;
+        };
+        crate::framegen::record(self.0, crate::framegen::Inputs { depth, motion, frame, pose: None });
+    }
 }
 
 /// What frame generation needs of an upscaled frame besides its depth and
@@ -159,32 +83,50 @@ pub fn use_frame_generation(dir: &std::path::Path, ml: bool) -> Result<String, S
     crate::framegen::load(dir, ml)
 }
 
-/// At a host upscale recorded into the title list `list`: its depth and
-/// motion textures (title resources) and constants feed frame generation
-/// for the next present, once the list has run. Nothing when it is off.
-pub fn frame_generation_inputs(
-    list: *const Object,
-    depth: *const Object,
-    motion: *const Object,
-    frame: FrameInputs,
-) {
-    if !crate::framegen::enabled() {
-        return;
+/// For the F3 overlay: the PC upscaler serving the title's (FSR major
+/// version, 0 none) and its last upscale, render size to output size.
+static UPSCALER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static UPSCALE: std::sync::Mutex<([u32; 2], [u32; 2])> = std::sync::Mutex::new(([0; 2], [0; 2]));
+
+/// The host's FidelityFX upscaler of major version `version` serves the title's.
+pub fn upscaler_selected(version: u8) {
+    UPSCALER.store(version, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// An upscale from `render` to `output` pixels ran.
+pub fn upscaled(render: [u32; 2], output: [u32; 2]) {
+    if let Ok(mut u) = UPSCALE.try_lock() {
+        *u = (render, output);
     }
-    let (Some(host), Some(depth), Some(motion)) = (
-        crate::list::host_list(list),
-        crate::resource::host_copy(depth),
-        crate::resource::host_copy(motion),
-    ) else {
-        return;
-    };
-    crate::framegen::record(
-        host,
-        crate::framegen::Inputs {
-            depth,
-            motion,
-            frame,
-            pose: None,
-        },
-    );
+}
+
+/// (FSR major version, 0 none; render size; output size) for the overlay.
+pub(crate) fn upscaler_status() -> (u8, [u32; 2], [u32; 2]) {
+    let (render, output) = *UPSCALE.lock().unwrap_or_else(|e| e.into_inner());
+    (UPSCALER.load(std::sync::atomic::Ordering::Relaxed), render, output)
+}
+
+/// The producer recorded its output on the host's command list.
+pub fn output_written(resource: This) {
+    crate::texture::host_written(resource);
+}
+
+/// Settle submitted title work before releasing a provider's private GPU resources.
+pub fn finish_submitted() {
+    crate::queue::before_sync();
+    crate::host::settle_for_fence();
+}
+
+/// Runs `f` with the host list behind the title list `list` (open for
+/// recording); `None` without one. What `f` binds (descriptor heaps, root
+/// signatures, pipeline) is replaced before the list's next draw or
+/// dispatch.
+pub fn record<R>(list: This, f: impl FnOnce(&Recording<'_>) -> R) -> Option<R> {
+    let list = crate::list::thin::for_external(list)?;
+    let mut out = None;
+    crate::list::with_state(list, |host, state| {
+        out = Some(f(&Recording(host)));
+        state.external_compute();
+    });
+    out
 }

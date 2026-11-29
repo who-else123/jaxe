@@ -25,8 +25,12 @@ const EVERY: Duration = Duration::from_millis(250);
 const GLYPH: (u32, u32) = (5, 7);
 
 /// Logical canvas dimensions (1x at <=1600p, 2x at 4K).
-const BASE_W: u32 = 540;
-const BASE_H: u32 = 354;
+const BASE_W: u32 = 570;
+const BASE_H: u32 = 120;
+
+/// Logical dimensions of the automatic shader-compilation banner.
+const BANNER_W: u32 = 480;
+const BANNER_H: u32 = 56;
 
 /// How many recent frames the live frame-time graph keeps.
 const HISTORY: usize = 172;
@@ -36,22 +40,17 @@ const HISTORY: usize = 172;
 const UPLOADS: usize = 4;
 
 // Palette (sRGB 0..255).
-const BG: [u8; 3] = [18, 20, 25];
-const BORDER: [u8; 3] = [56, 62, 74];
-const GRAPH_BG: [u8; 3] = [11, 13, 17];
-const GRAPH_GRID: [u8; 3] = [44, 48, 58];
-const GRAPH_FLOOR: [u8; 3] = [112, 62, 34];
-const BAR_BG: [u8; 3] = [34, 38, 46];
-const BAR_FILL_LO: [u8; 3] = [88, 212, 232];
-const BAR_FILL_HI: [u8; 3] = [116, 178, 252];
-const LABEL: [u8; 3] = [108, 178, 252];
-const WHITE: [u8; 3] = [240, 243, 248];
-const MUTED: [u8; 3] = [170, 178, 192];
-const SEP: [u8; 3] = [96, 104, 118];
-const GREEN: [u8; 3] = [138, 236, 72];
-const YELLOW: [u8; 3] = [245, 208, 66];
-const ORANGE: [u8; 3] = [246, 134, 54];
-const RED: [u8; 3] = [242, 76, 66];
+const BG: [u8; 3] = [14, 14, 16];
+/// Monitoring-overlay text colours: names, values, FPS label.
+const CYAN: [u8; 3] = [120, 220, 230];
+const ORANGE_T: [u8; 3] = [245, 140, 50];
+const PINK: [u8; 3] = [240, 90, 160];
+const BAR_BG: [u8; 3] = [38, 38, 42];
+const WHITE: [u8; 3] = [236, 236, 238];
+const MUTED: [u8; 3] = [150, 150, 156];
+/// AMD red marks the good state (was green); slower frames darker red, spikes gray.
+const YELLOW: [u8; 3] = [196, 62, 66];
+const ORANGE: [u8; 3] = [140, 46, 50];
 
 fn asked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -121,11 +120,46 @@ const fn glyph(c: u8) -> [u8; 7] {
         b'.' => [0, 0, 0, 0, 0, 0b01100, 0b01100],
         b'/' => [0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000],
         b'-' => [0, 0, 0, 0b11111, 0, 0, 0],
+        b'>' => [0b10000, 0b01000, 0b00100, 0b00010, 0b00100, 0b01000, 0b10000],
         b'|' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
         b'%' => [0b11001, 0b11010, 0b00010, 0b00100, 0b01000, 0b01011, 0b10011],
         b':' => [0, 0b00100, 0b00100, 0, 0b00100, 0b00100, 0],
         b' ' => [0; 7],
         _ => [0b11111, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11111],
+    }
+}
+
+/// Corner where the HUD box is copied (`VICTORY_PANEL_POS=top-right|top-left|bottom-right|bottom-left`).
+/// Defaults to `top-right` so the overlay never obscures top-left quest objectives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Corner {
+    TopRight,
+    TopLeft,
+    BottomRight,
+    BottomLeft,
+}
+
+fn corner() -> Corner {
+    static CORNER: OnceLock<Corner> = OnceLock::new();
+    *CORNER.get_or_init(|| {
+        let v = std::env::var("VICTORY_PANEL_POS").unwrap_or_default();
+        match v.trim().to_ascii_lowercase().as_str() {
+            "top-right" | "tr" | "right" => Corner::TopRight,
+            "bottom-right" | "br" => Corner::BottomRight,
+            "bottom-left" | "bl" => Corner::BottomLeft,
+            _ => Corner::TopLeft,
+        }
+    })
+}
+
+fn panel_origin(corner: Corner, screen: (u32, u32), box_size: (u32, u32)) -> (u32, u32) {
+    let w = box_size.0.min(screen.0);
+    let h = box_size.1.min(screen.1);
+    match corner {
+        Corner::TopLeft => (0, 0),
+        Corner::TopRight => (screen.0.saturating_sub(w), 0),
+        Corner::BottomLeft => (0, screen.1.saturating_sub(h)),
+        Corner::BottomRight => (screen.0.saturating_sub(w), screen.1.saturating_sub(h)),
     }
 }
 
@@ -239,17 +273,6 @@ impl Canvas {
         x
     }
 
-    /// Draws `text` with `|` separators rendered in `SEP`.
-    fn text_sep(&mut self, mut x: u32, y: u32, px: u32, color: [u8; 3], text: &str) -> u32 {
-        for (i, part) in text.split('|').enumerate() {
-            if i > 0 {
-                x = self.text(x, y, px, SEP, "|");
-            }
-            x = self.text(x, y, px, color, part);
-        }
-        x
-    }
-
     /// Packs the logical canvas scaled by `scale` into swap-chain bytes.
     fn pack(&self, scale: u32, format: DXGI_FORMAT, pitch: usize) -> Vec<u8> {
         let bytes = bpp(format).unwrap_or(4);
@@ -349,6 +372,79 @@ fn system_memory() -> (u64, u64, u64, u64) {
     )
 }
 
+/// The PC's memory as `32GB DDR5-6000`: installed size, the modules' type and
+/// the speed they run at, as Task Manager shows it (SMBIOS memory devices: the
+/// configured speed, else the rated one). What is not known is left out.
+fn ram_name() -> &'static str {
+    use windows_sys::Win32::System::SystemInformation::{GetPhysicallyInstalledSystemMemory, GetSystemFirmwareTable};
+    static NAME: OnceLock<String> = OnceLock::new();
+    NAME.get_or_init(|| {
+        let mut kb = 0u64;
+        // SAFETY: a plain query into our variable.
+        let gb = if unsafe { GetPhysicallyInstalledSystemMemory(&mut kb) } != 0 { (kb as f64 / 1_048_576.0).round() as u64 } else { 0 };
+        const RSMB: u32 = 0x5253_4D42;
+        // SAFETY: a size query, then the table into a buffer of that size.
+        let size = unsafe { GetSystemFirmwareTable(RSMB, 0, std::ptr::null_mut(), 0) };
+        let mut raw = vec![0u8; size as usize];
+        let got = if size > 8 { unsafe { GetSystemFirmwareTable(RSMB, 0, raw.as_mut_ptr(), size) } } else { 0 };
+        // The table follows an 8-byte header (`RawSMBIOSData`).
+        let (kind, speed) = if got > 8 { memory_from_smbios(&raw[8..got.min(size) as usize]) } else { (None, 0) };
+        let size = if gb > 0 { format!("{gb}GB") } else { String::new() };
+        let text = match (kind, speed) {
+            (Some(k), 1..) => format!("{size} {k}-{speed}"),
+            (Some(k), 0) => format!("{size} {k}"),
+            (None, 1..) => format!("{size} RAM {speed}MT/S"),
+            (None, 0) => format!("{size} RAM"),
+        };
+        text.trim().to_owned()
+    })
+}
+
+/// The memory devices (SMBIOS type 17) of a raw SMBIOS table: their type's
+/// name and the highest speed in MT/s (configured where given, else rated).
+fn memory_from_smbios(table: &[u8]) -> (Option<&'static str>, u32) {
+    let (mut kind, mut speed) = (None, 0u32);
+    let mut at = 0usize;
+    while at + 4 <= table.len() {
+        let (ty, len) = (table[at], usize::from(table[at + 1]));
+        if len < 4 || at + len > table.len() {
+            break;
+        }
+        let f = &table[at..at + len];
+        let word = |o: usize| f.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+        let dword = |o: usize| f.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+        // Speed fields: 0 unknown, 0xFFFF the extended dword instead.
+        let mts = |o: usize, ext: usize| match word(o) {
+            Some(0xFFFF) => dword(ext).unwrap_or(0),
+            Some(v) => u32::from(v),
+            None => 0,
+        };
+        if ty == 17 && word(0x0C).is_some_and(|size| size != 0) {
+            kind = kind.or(match f.get(0x12) {
+                Some(0x18) => Some("DDR3"),
+                Some(0x1A) => Some("DDR4"),
+                Some(0x1D) => Some("LPDDR3"),
+                Some(0x1E) => Some("LPDDR4"),
+                Some(0x22) => Some("DDR5"),
+                Some(0x23) => Some("LPDDR5"),
+                _ => None,
+            });
+            let configured = mts(0x20, 0x58);
+            speed = speed.max(if configured > 0 { configured } else { mts(0x15, 0x54) });
+        }
+        if ty == 127 {
+            break;
+        }
+        // The structure's strings follow it, ended by two zero bytes.
+        let mut end = at + len;
+        while end + 1 < table.len() && (table[end], table[end + 1]) != (0, 0) {
+            end += 1;
+        }
+        at = end + 2;
+    }
+    (kind, speed)
+}
+
 /// Per-logical-CPU utilization tracker via `NtQuerySystemInformation(8)`.
 #[derive(Default)]
 struct CpuMeter {
@@ -382,7 +478,7 @@ impl CpuMeter {
                     return None;
                 }
                 let p = GetProcAddress(ntdll, c"NtQuerySystemInformation".as_ptr().cast())?;
-                Some(std::mem::transmute::<_, NtQuery>(p))
+                Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, NtQuery>(p))
             }
         });
         let Some(query) = query else { return };
@@ -406,9 +502,7 @@ impl CpuMeter {
             self.cores_pct.clear();
             let mut sum = 0.0f32;
             for (&(pi, pt), &(ni, nt)) in self.prev.iter().zip(&now) {
-                let dt = (nt - pt).max(1) as f32;
-                let di = (ni - pi).clamp(0, nt - pt) as f32;
-                let busy = ((1.0 - di / dt) * 100.0).clamp(0.0, 100.0);
+                let busy = busy_pct((pi, pt), (ni, nt));
                 self.cores_pct.push(busy);
                 sum += busy;
             }
@@ -460,11 +554,19 @@ impl Counters {
 }
 
 /// Snapshot of data rendered onto the HUD canvas.
+// Not every field is drawn (the snapshot is the overlay's data, the paint picks).
+#[allow(dead_code)]
 struct Snapshot {
     fps: f64,
     fg_mode: u8,
     fg_enabled: bool,
     fg_out_fps: Option<f64>,
+    /// Frame generation loaded (3, 4 ML), 0 none.
+    fg_loaded: u8,
+    /// The PC upscaler (FSR major version, 0 none) and its last upscale.
+    fsr_version: u8,
+    render_size: [u32; 2],
+    output_size: [u32; 2],
     frame_ms: f64,
     gpu_ms: f64,
     gpu_pct: u32,
@@ -486,6 +588,7 @@ struct Snapshot {
     vram_bvh_gb: f64,
     vram_other: Option<u64>,
     cpu_name: String,
+    ram_name: String,
     cpu_pct: f32,
     cores_pct: Vec<f32>,
     proc_ram_gb: f64,
@@ -503,183 +606,172 @@ fn display_gib(bytes: Option<u64>) -> String {
     bytes.map_or_else(|| "N/A".to_owned(), |n| format!("{:.1}", gib(n)))
 }
 
-fn video_memory_lines(
-    local: Option<(u64, u64)>,
-    dedicated: Option<u64>,
-    shared: Option<u64>,
-) -> [String; 2] {
-    [
-        format!(
-            "LOCAL {} | BUDGET {} GiB",
-            display_gib(local.map(|s| s.0)),
-            display_gib(local.map(|s| s.1)),
-        ),
-        format!("DED CAP {} | SHARED {} GiB", display_gib(dedicated), display_gib(shared)),
-    ]
-}
 
-fn fps_color(fps: f64) -> [u8; 3] {
-    if fps >= 25.0 {
-        GREEN
-    } else if fps >= 14.0 {
-        YELLOW
-    } else {
-        ORANGE
-    }
-}
 
-fn frametime_color(ms: f32) -> [u8; 3] {
-    if ms <= 38.0 {
-        GREEN
-    } else if ms <= 72.0 {
-        YELLOW
-    } else if ms <= 115.0 {
-        ORANGE
-    } else {
-        RED
-    }
-}
+
 
 fn trunc(s: &str, max: usize) -> String {
     if s.len() <= max { s.to_owned() } else { s[..max].to_owned() }
 }
 
-/// Paints the full colour HUD canvas.
+/// A processor's or card's full model name without the decorations that only
+/// take room: `(R)`, `(TM)`, `CPU @ 2.90GHz`, `8-Core Processor`, `w/ Radeon
+/// Graphics`, extra spaces. `AMD Ryzen 7 9800X3D 8-Core Processor` ->
+/// `AMD RYZEN 7 9800X3D`; `Intel(R) Core(TM) i5-10400F CPU @ 2.90GHz` ->
+/// `INTEL CORE I5-10400F`.
+fn short_name(name: &str) -> String {
+    let mut n = name.replace("(R)", "").replace("(r)", "").replace("(TM)", "").replace("(tm)", "");
+    for cut in [" CPU @", " @ ", " with Radeon", " w/ Radeon", " Processor"] {
+        if let Some(i) = n.find(cut) {
+            n.truncate(i);
+        }
+    }
+    let words: Vec<&str> = n.split_whitespace().filter(|w| !(w.ends_with("-Core") || w.ends_with("-core"))).collect();
+    words.join(" ").to_ascii_uppercase()
+}
+
+/// Frame generation for the overlay: `FG4 ML 60FPS` while it doubles frames,
+/// `FG3 WAITING` when loaded but not running yet, `FG OFF` otherwise.
+fn fg_label(s: &Snapshot) -> (String, [u8; 3]) {
+    match (s.fg_mode, s.fg_loaded, s.fg_out_fps) {
+        (mode @ 1.., _, Some(out)) => (format!("FG{mode}{} {:.0}FPS", if mode >= 4 { " ML" } else { "" }, out.round()), PINK),
+        (_, loaded @ 1.., _) => (format!("FG{loaded} WAITING"), MUTED),
+        _ => ("FG OFF".to_owned(), MUTED),
+    }
+}
+
+/// Resolution and upscaler for the overlay: `1920X1080>3840X2160` and
+/// `FSR4 PERF`, or the output size alone and `NATIVE`.
+fn upscale_labels(s: &Snapshot) -> (String, String) {
+    let (version, render, output) = (s.fsr_version, s.render_size, s.output_size);
+    if version == 0 || render[0] == 0 || output[0] == 0 {
+        return (format!("{}X{}", s.width, s.height), "NATIVE".to_owned());
+    }
+    let ratio = f64::from(output[0]) / f64::from(render[0].max(1));
+    let mode = match ratio {
+        r if r >= 2.9 => "ULTRA PERF",
+        r if r >= 1.95 => "PERF",
+        r if r >= 1.65 => "BALANCED",
+        r if r >= 1.45 => "QUALITY",
+        r if r >= 1.05 => "CUSTOM",
+        _ => "NATIVE AA",
+    };
+    (format!("{}X{}>{}X{}", render[0], render[1], output[0], output[1]), format!("FSR{version} {mode}"))
+}
+
+/// Paints the HUD in the style of a compact monitoring overlay (rows of
+/// value + small unit, an FPS row, a frame-time line), on a dark strip.
 fn paint_hud(s: &Snapshot) -> Canvas {
     let mut c = Canvas::new(BASE_W, BASE_H, BG);
-    c.border(0, 0, BASE_W, BASE_H, BORDER);
-
-    // 1. Large coloured FPS header (shows generated output FPS when FG is active).
-    let shown_fps = s.fg_out_fps.unwrap_or(s.fps);
-    let fps_str = format!("{:.0} FPS", shown_fps.round());
-    c.text(14, 12, 4, fps_color(shown_fps), &fps_str);
-    // Subtle FPS decimal or live Frame Gen badge on the right of the header.
-    let (badge, badge_col) = if s.fg_out_fps.is_some() {
-        (format!("FG{} 2X | {:.1} BASE", s.fg_mode, s.fps), BAR_FILL_LO)
-    } else if s.fg_mode != 0 {
-        (format!("FG{} WAIT | {:.1}", s.fg_mode, s.fps), YELLOW)
-    } else if s.fg_enabled {
-        (format!("FG OFF | {:.1} FPS", s.fps), ORANGE)
-    } else {
-        (format!("{:.1} FPS", s.fps), MUTED)
+    // Big value then its small unit; returns the next x.
+    let val = |c: &mut Canvas, x: u32, y: u32, color: [u8; 3], v: &str, unit: &str| -> u32 {
+        let x = c.text(x, y, 2, color, v);
+        c.text(x + 2, y + 7, 1, color, unit) + 4
     };
-    c.text_sep(BASE_W.saturating_sub(14 + badge.len() as u32 * 12), 24, 2, badge_col, &badge);
+    let (col1, col2, col3, col4) = (8u32, 296u32, 376u32, 476u32);
 
-    // 2. Resolution | draws | GPU ms.
-    let row2 = format!("{}X{} | {} DRAWS | GPU {:.1}MS", s.width, s.height, s.draws, s.gpu_ms);
-    c.text_sep(14, 48, 2, WHITE, &trunc(&row2, 43));
+    // Row 1: CPU name | CPU load | process RAM | frame (ms).
+    c.text(col1, 4, 2, CYAN, &trunc(&short_name(&s.cpu_name), 23));
+    val(&mut c, col2, 4, ORANGE_T, &format!("{:.0}", s.cpu_pct), "%");
+    val(&mut c, col3, 4, ORANGE_T, &format!("{:.1}", s.proc_ram_gb), "GB");
+    val(&mut c, col4, 4, ORANGE_T, &format!("{:.1}", s.frame_ms), "MS");
 
-    // 3. Frame | submit | 1% low | max.
-    let row3 = format!(
-        "FRAME {:.1} | SUB {:.1} | 1% {:.0} | MAX {:.0}",
-        s.frame_ms, s.submit_ms, s.low1_fps, s.max_ms
-    );
-    c.text_sep(14, 68, 2, MUTED, &trunc(&row3, 43));
+    // Row 2: system RAM | used / total.
+    c.text(col1, 22, 2, CYAN, &trunc(&s.ram_name, 23));
+    val(&mut c, col2, 22, ORANGE_T, &format!("{:.0}", (s.sys_ram_used_gb / s.sys_ram_total_gb.max(1.0) * 100.0).round()), "%");
+    val(&mut c, col3, 22, ORANGE_T, &format!("{:.1}", s.sys_ram_used_gb), "GB");
+    val(&mut c, col4, 22, ORANGE_T, &format!("{:.1}", s.sys_commit_gb), "CMT");
 
-    // 4. Live frame-time sparkline graph.
-    let (gx, gy, gw, gh) = (12u32, 90u32, BASE_W - 24, 76u32);
-    c.rect(gx, gy, gw, gh, GRAPH_BG);
-    c.border(gx, gy, gw, gh, BORDER);
+    // Row 3: GPU name | GPU load | VRAM | shared.
+    c.text(col1, 40, 2, CYAN, &trunc(&short_name(&s.gpu_name), 23));
+    val(&mut c, col2, 40, ORANGE_T, &format!("{}", s.gpu_pct), "%");
+    val(&mut c, col3, 40, ORANGE_T, &display_gib(s.vram_local.map(|v| v.0)), "GB");
+    val(&mut c, col4, 40, ORANGE_T, &display_gib(s.vram_shared), "SH");
 
-    // Scale graph ceiling dynamically (min 100 ms, up to 200 ms if spikes exist).
-    let peak = s.history_ms.iter().copied().fold(100.0f32, f32::max).min(220.0);
-    let max_scale = if peak > 140.0 { 200.0 } else if peak > 90.0 { 133.0 } else { 100.0 };
+    // Row 4: FPS | 1% low | GPU ms | frame time.
+    c.text(col1, 62, 2, PINK, "FPS");
+    let shown_fps = s.fg_out_fps.unwrap_or(s.fps);
+    val(&mut c, 70, 58, WHITE, &format!("{:.0}", shown_fps.round()), "FPS");
+    val(&mut c, col2 + 4, 58, WHITE, &format!("{:.0}", s.low1_fps.round()), "1%");
+    val(&mut c, col3, 58, WHITE, &format!("{:.1}", s.gpu_ms), "GPU");
+    val(&mut c, col4, 58, WHITE, &format!("{:.1}", s.frame_ms), "MS");
 
-    // Reference lines at 33 ms (30 FPS) and 66 ms (15 FPS).
-    for &ref_ms in &[33.3f32, 66.7f32] {
-        if ref_ms < max_scale {
-            let ly = gy + gh - 2 - ((ref_ms / max_scale) * (gh - 4) as f32) as u32;
-            c.rect(gx + 1, ly, gw - 2, 1, GRAPH_GRID);
-            c.text(gx + 4, ly.saturating_sub(8), 1, MUTED, &format!("{:.0}", ref_ms));
-        }
+    // Row 5: draws and frame generation | resolution | upscaler.
+    let x = val(&mut c, col1, 80, WHITE, &format!("{}", s.draws), "DRAWS");
+    let (fg_text, fg_color) = fg_label(s);
+    c.text(x + 10, 84, 1, fg_color, &fg_text);
+    let (res_text, up_text) = upscale_labels(s);
+    c.text(col2, 84, 1, CYAN, &res_text);
+    c.text(col4, 84, 1, ORANGE_T, &up_text);
+
+    // Row 6: the frame-time label right against its line (newest on the
+    // right, 33 ms at mid-height).
+    let label_w = 9 * (GLYPH.0 + 1);
+    c.text(col1, 104, 1, PINK, "FRAMETIME");
+    let gx = col1 + label_w + 4;
+    let (gy, gh) = (98u32, 18u32);
+    let gw = BASE_W - 8 - gx;
+    // The whole history stretched over the line's width, from the label on.
+    let n = s.history_ms.len();
+    let mut last: Option<u32> = None;
+    for x in 0..gw {
+        let Some(&ms) = (n > 0).then(|| &s.history_ms[(x as usize * n / gw.max(1) as usize).min(n - 1)]) else { break };
+        let frac = (ms / 66.7).clamp(0.0, 1.0);
+        let y = gy + gh - 1 - (frac * (gh - 1) as f32) as u32;
+        let (top, bottom) = last.map_or((y, y), |l| (l.min(y), l.max(y)));
+        c.rect(gx + x, top, 1, bottom - top + 1, WHITE);
+        last = Some(y);
     }
-
-    // Bars (3 px wide each, right-aligned so newest frame is on the right).
-    let bar_w = 3u32;
-    let slots = (gw - 4) / bar_w;
-    let n = s.history_ms.len().min(slots as usize);
-    let start_x = gx + gw - 2 - (n as u32) * bar_w;
-    for (i, &ms) in s.history_ms[s.history_ms.len() - n..].iter().enumerate() {
-        let frac = (ms / max_scale).clamp(0.02, 1.0);
-        let h = ((frac * (gh - 4) as f32) as u32).max(2);
-        let bx = start_x + i as u32 * bar_w;
-        let by = gy + gh - 2 - h;
-        let top_col = frametime_color(ms);
-        // Warm base fill + crisp coloured cap/spike (matches reference style).
-        let cap = h.min(if ms > 72.0 { h } else { 5 });
-        if h > cap {
-            c.rect(bx, by + cap, bar_w - 1, h - cap, GRAPH_FLOOR);
-        }
-        c.rect(bx, by, bar_w - 1, cap, top_col);
-    }
-
-    // 5. Hardware & memory rows.
-    let val_x = 104u32;
-    let max_chars = ((BASE_W - val_x - 10) / 12) as usize;
-
-    // GPU
-    c.text(14, 176, 2, LABEL, "GPU");
-    let gpu_line = format!("{} {}%", trunc(&s.gpu_name, max_chars.saturating_sub(5)), s.gpu_pct);
-    c.text(val_x, 176, 2, WHITE, &trunc(&gpu_line, max_chars));
-
-    // VRAM
-    c.text(14, 196, 2, LABEL, "VRAM");
-    let near_budget = s.vram_local.is_some_and(|(used, budget)| {
-        budget != 0 && used as f64 / budget as f64 >= 0.92
-    });
-    let [local, capacity] = video_memory_lines(s.vram_local, s.vram_dedicated, s.vram_shared);
-    c.text_sep(val_x, 196, 2, if near_budget { ORANGE } else { WHITE }, &local);
-    c.text_sep(val_x, 216, 2, WHITE, &capacity);
-
-    // VRAM breakdown (Render Targets | Textures/Pool | Card Buffers | BVH Arenas | Other/Driver)
-    let vram_detail = format!(
-        "RT {:.1} | TX {:.1} | BF {:.1} | BV {:.1} | O {}",
-        s.vram_rt_gb, s.vram_tex_gb, s.vram_buf_gb, s.vram_bvh_gb, display_gib(s.vram_other)
-    );
-    c.text_sep(14, 236, 2, MUTED, &trunc(&vram_detail, 43));
-
-    // CPU + per-core bars
-    c.text(14, 256, 2, LABEL, "CPU");
-    let cpu_line = format!("{} {:.0}%", trunc(&s.cpu_name, max_chars.saturating_sub(5)), s.cpu_pct);
-    c.text(val_x, 256, 2, WHITE, &trunc(&cpu_line, max_chars));
-
-    let cores = s.cores_pct.len().clamp(1, 32);
-    let area_w = BASE_W - val_x - 14;
-    let gap = 2u32;
-    let cw = ((area_w + gap) / cores as u32).saturating_sub(gap).max(4);
-    let bar_h = 22u32;
-    let bar_y = 276u32;
-    for (i, &pct) in s.cores_pct.iter().take(cores).enumerate() {
-        let bx = val_x + i as u32 * (cw + gap);
-        c.rect(bx, bar_y, cw, bar_h, BAR_BG);
-        let fh = ((pct / 100.0) * bar_h as f32).round() as u32;
-        if fh > 0 {
-            let fh = fh.min(bar_h);
-            let col = if pct >= 85.0 { BAR_FILL_HI } else { BAR_FILL_LO };
-            c.rect(bx, bar_y + bar_h - fh, cw, fh, col);
-        }
-    }
-
-    // VICTORY
-    c.text(14, 308, 2, LABEL, "VICTORY");
-    let vic_line = format!("COMMIT {:.1} GiB | DROP {}", s.proc_ram_gb, s.dropped);
-    c.text_sep(val_x, 308, 2, WHITE, &trunc(&vic_line, max_chars));
-
-    // RAM
-    c.text(14, 328, 2, LABEL, "RAM");
-    let ram_line = format!(
-        "{:.1}/{:.1} GiB | CMT {:.1}",
-        s.sys_ram_used_gb, s.sys_ram_total_gb, s.sys_commit_gb
-    );
-    c.text_sep(val_x, 328, 2, WHITE, &trunc(&ram_line, max_chars));
-
     c
+}
+
+/// Paints the automatic shader-compilation status banner shown while pipelines
+/// are actively being compiled in the background (`crate::pipeline::making() > 0`).
+fn paint_compile_banner(remaining: u64, peak: u64) -> Canvas {
+    let mut c = Canvas::new(BANNER_W, BANNER_H, BG);
+    c.border(0, 0, BANNER_W, BANNER_H, ORANGE);
+    let title = format!("COMPILING SHADERS: {remaining} LEFT");
+    c.text(14, 8, 2, YELLOW, &trunc(&title, 37));
+    c.text(14, 27, 1, MUTED, "PLEASE WAIT - FPS AND LIGHTING SETTLE ONCE DONE");
+    let (bx, by, bw, bh) = (14u32, 40u32, BANNER_W - 28, 8u32);
+    c.rect(bx, by, bw, bh, BAR_BG);
+    let total = peak.max(remaining).max(1);
+    let done = total.saturating_sub(remaining);
+    let fill = ((done as f64 / total as f64) * bw as f64).round() as u32;
+    let fill = fill.clamp(8, bw);
+    c.rect(bx, by, fill, bh, YELLOW);
+    c
+}
+
+/// Top-center origin for the shader-compilation banner, shifting to bottom-center
+/// if the F3 HUD is visible and would intersect it on a narrow screen.
+fn banner_origin(
+    screen: (u32, u32),
+    banner: (u32, u32),
+    scale: u32,
+    hud_box: Option<(u32, u32, u32, u32)>,
+) -> (u32, u32) {
+    let bw = banner.0.min(screen.0);
+    let bh = banner.1.min(screen.1);
+    let pad = 12 * scale;
+    let x = screen.0.saturating_sub(bw) / 2;
+    let top_y = pad.min(screen.1.saturating_sub(bh));
+    if let Some((hx, hy, hw, hh)) = hud_box {
+        let overlaps = x < hx + hw && x + bw > hx && top_y < hy + hh && top_y + bh > hy;
+        if overlaps {
+            let bot_y = screen.1.saturating_sub(bh + pad);
+            return (x, bot_y);
+        }
+    }
+    (x, top_y)
 }
 
 /// The buffers of a box that size and format.
 struct Buffers {
     format: DXGI_FORMAT,
     scale: u32,
+    width: u32,
+    height: u32,
     pitch: u32,
     uploads: Vec<(ID3D12Resource, *mut u8)>,
     card: ID3D12Resource,
@@ -695,8 +787,9 @@ struct Buffers {
 unsafe impl Send for Buffers {}
 
 impl Buffers {
-    fn new(host: &Host, format: DXGI_FORMAT, scale: u32) -> Option<Buffers> {
-        let (width, height) = size(scale);
+    fn new(host: &Host, format: DXGI_FORMAT, scale: u32, logical_w: u32, logical_h: u32) -> Option<Buffers> {
+        let width = logical_w * scale;
+        let height = logical_h * scale;
         let pitch = (width * bpp(format)? as u32).next_multiple_of(256);
         let bytes = u64::from(pitch) * u64::from(height);
         let uploads = (0..UPLOADS).map(|_| host.upload_buffer(bytes)).collect::<Option<Vec<_>>>()?;
@@ -721,15 +814,84 @@ impl Buffers {
                 .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut card)
                 .ok()?;
         }
-        Some(Buffers { format, scale, pitch, uploads, card: card?, turn: 0, fresh: false, uploaded: false })
+        Some(Buffers {
+            format,
+            scale,
+            width,
+            height,
+            pitch,
+            uploads,
+            card: card?,
+            turn: 0,
+            fresh: false,
+            uploaded: false,
+        })
     }
 
-    fn write(&mut self, snap: &Snapshot) {
-        let picture = paint_hud(snap).pack(self.scale, self.format, self.pitch as usize);
+    fn write_canvas(&mut self, canvas: &Canvas) {
+        let picture = canvas.pack(self.scale, self.format, self.pitch as usize);
         self.turn = (self.turn + 1) % UPLOADS;
         // SAFETY: a mapped upload buffer of the picture's size, which the card read a second or more ago.
         unsafe { std::ptr::copy_nonoverlapping(picture.as_ptr(), self.uploads[self.turn].1, picture.len()) };
         self.fresh = true;
+    }
+
+    fn copy_to(
+        &mut self,
+        list: &ID3D12GraphicsCommandList,
+        back: &ID3D12Resource,
+        (screen_w, screen_h): (u32, u32),
+        (dst_x, dst_y): (u32, u32),
+    ) {
+        // SAFETY: an open list and live resources; the box lies within both.
+        unsafe {
+            if std::mem::take(&mut self.fresh) {
+                if self.uploaded {
+                    list.ResourceBarrier(&[transition(
+                        &self.card,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    )]);
+                }
+                list.CopyResource(&self.card, &self.uploads[self.turn].0);
+                list.ResourceBarrier(&[transition(
+                    &self.card,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                self.uploaded = true;
+            }
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&self.card),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: self.format,
+                            Width: self.width,
+                            Height: self.height,
+                            Depth: 1,
+                            RowPitch: self.pitch,
+                        },
+                    },
+                },
+            };
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(back),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let part = D3D12_BOX {
+                left: 0,
+                top: 0,
+                front: 0,
+                right: self.width.min(screen_w.saturating_sub(dst_x)),
+                bottom: self.height.min(screen_h.saturating_sub(dst_y)),
+                back: 1,
+            };
+            list.CopyTextureRegion(&to, dst_x, dst_y, 0, &from, Some(&part));
+        }
     }
 }
 
@@ -750,6 +912,14 @@ pub(super) struct Panel {
     changed: bool,
     buffers: Option<Buffers>,
     failed: bool,
+    /// Live shader-compilation banner state (shown automatically whenever `pipeline::making() > 0`).
+    compile_making: u64,
+    compile_peak: u64,
+    compile_since: Instant,
+    compile_zero_since: Option<Instant>,
+    compile_changed: bool,
+    banner: Option<Buffers>,
+    banner_failed: bool,
 }
 
 impl Panel {
@@ -770,20 +940,49 @@ impl Panel {
             changed: false,
             buffers: None,
             failed: false,
+            compile_making: 0,
+            compile_peak: 0,
+            compile_since: now,
+            compile_zero_since: None,
+            compile_changed: false,
+            banner: None,
+            banner_failed: false,
         }
     }
 
     /// A frame was presented; `line`: the counters go back to 0 right behind
-    /// this call. (Not shown it asks for the key's state and no more.)
+    /// this call. (Not shown it asks for the key's state and shader queue.)
     pub(super) fn frame(&mut self, line: bool) {
         if pressed() {
             shown().fetch_xor(true, Ordering::Relaxed);
+        }
+        let now = Instant::now();
+        let making = crate::pipeline::making();
+        if making > 0 {
+            self.compile_zero_since = None;
+            if making > self.compile_peak {
+                self.compile_peak = making;
+            }
+            if self.compile_making == 0
+                || (self.compile_making != making && now.duration_since(self.compile_since) >= EVERY)
+            {
+                self.compile_making = making;
+                self.compile_since = now;
+                self.compile_changed = true;
+            }
+        } else if self.compile_making != 0 {
+            self.compile_making = 0;
+            self.compile_zero_since = Some(now);
+        } else if let Some(since) = self.compile_zero_since
+            && now.duration_since(since) >= Duration::from_secs(2)
+        {
+            self.compile_peak = 0;
+            self.compile_zero_since = None;
         }
         if !shown().load(Ordering::Relaxed) {
             self.frames = 0;
             return;
         }
-        let now = Instant::now();
         let dt_ms = (now - self.last).as_secs_f64() * 1e3;
         if self.frames == 0 && now - self.last > 2 * EVERY {
             (self.since, self.last, self.worst, self.before) = (now, now, 0.0, Counters::now());
@@ -839,6 +1038,7 @@ impl Panel {
         let (sys_used, sys_total, sys_commit, _) = system_memory();
         let (gpu_name, dedicated) = gpu_info(host);
         let (fg_mode, fg_total) = crate::framegen::hud_status();
+        let upscaler = crate::external::upscaler_status();
         let fg_delta = fg_total.saturating_sub(self.last_fg_generated);
         self.last_fg_generated = fg_total;
         let fg_out_fps = (fg_mode != 0 && fg_delta > 0)
@@ -849,6 +1049,10 @@ impl Panel {
             fg_mode,
             fg_enabled: crate::framegen::enabled(),
             fg_out_fps,
+            fg_loaded: crate::framegen::loaded_version(),
+            fsr_version: upscaler.0,
+            render_size: upscaler.1,
+            output_size: upscaler.2,
             frame_ms: ms,
             gpu_ms,
             gpu_pct,
@@ -869,6 +1073,7 @@ impl Panel {
             vram_bvh_gb: gib(bvh_bytes),
             vram_other: other,
             cpu_name: cpu_name().to_owned(),
+            ram_name: ram_name().to_owned(),
             cpu_pct: self.cpu.total_pct,
             cores_pct: self.cpu.cores_pct.clone(),
             proc_ram_gb: gib(private),
@@ -882,8 +1087,9 @@ impl Panel {
         self.cost = now.elapsed();
     }
 
-    /// Records the copy of the box onto `back`, a buffer of the swap chain of
-    /// that size and format in the state to be copied into.
+    /// Records the copy of the HUD box and/or shader-compilation banner onto
+    /// `back`, a buffer of the swap chain of that size and format in the state
+    /// to be copied into.
     pub(super) fn draw(
         &mut self,
         host: &Host,
@@ -893,81 +1099,69 @@ impl Panel {
         format: DXGI_FORMAT,
     ) {
         self.last_size = (width, height);
-        if !shown().load(Ordering::Relaxed) || self.failed {
+        let draw_hud = shown().load(Ordering::Relaxed) && !self.failed && self.snap.is_some();
+        let draw_banner = self.compile_making > 0 && !self.banner_failed;
+        if !draw_hud && !draw_banner {
             return;
         }
-        let Some(snap) = self.snap.as_ref() else {
-            return;
-        };
         let began = Instant::now();
         // Not the title's: the frame recorder leaves it out.
         #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
         let scale = scale(height);
-        if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
-            // (What the card may still read stays: a picture's size changes once or twice in a run.)
-            std::mem::forget(self.buffers.take());
-            self.buffers = Buffers::new(host, format, scale);
-            self.failed = self.buffers.is_none();
-            self.changed = true;
-        }
-        let Some(buffers) = &mut self.buffers else { return };
-        if std::mem::take(&mut self.changed) {
-            buffers.write(snap);
-        }
-        let (w, h) = size(scale);
-        let list = &list.list;
-        // SAFETY: an open list and live resources; the box lies within both.
-        unsafe {
-            if std::mem::take(&mut buffers.fresh) {
-                if buffers.uploaded {
-                    list.ResourceBarrier(&[transition(
-                        &buffers.card,
-                        D3D12_RESOURCE_STATE_COPY_SOURCE,
-                        D3D12_RESOURCE_STATE_COPY_DEST,
-                    )]);
-                }
-                list.CopyResource(&buffers.card, &buffers.uploads[buffers.turn].0);
-                list.ResourceBarrier(&[transition(
-                    &buffers.card,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
-                    D3D12_RESOURCE_STATE_COPY_SOURCE,
-                )]);
-                buffers.uploaded = true;
+        let mut hud_box = None;
+
+        if draw_hud && let Some(snap) = self.snap.as_ref() {
+            if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
+                // (What the card may still read stays: a picture's size changes once or twice in a run.)
+                std::mem::forget(self.buffers.take());
+                self.buffers = Buffers::new(host, format, scale, BASE_W, BASE_H);
+                self.failed = self.buffers.is_none();
+                self.changed = true;
             }
-            let from = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(&buffers.card),
-                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                        Offset: 0,
-                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                            Format: format,
-                            Width: w,
-                            Height: h,
-                            Depth: 1,
-                            RowPitch: buffers.pitch,
-                        },
-                    },
-                },
-            };
-            let to = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(back),
-                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-            };
-            let part = D3D12_BOX {
-                left: 0,
-                top: 0,
-                front: 0,
-                right: w.min(width),
-                bottom: h.min(height),
-                back: 1,
-            };
-            list.CopyTextureRegion(&to, 0, 0, 0, &from, Some(&part));
+            if let Some(buffers) = &mut self.buffers {
+                if std::mem::take(&mut self.changed) {
+                    buffers.write_canvas(&paint_hud(snap));
+                }
+                let (w, h) = size(scale);
+                let (dst_x, dst_y) = panel_origin(corner(), (width, height), (w, h));
+                buffers.copy_to(&list.list, back, (width, height), (dst_x, dst_y));
+                hud_box = Some((dst_x, dst_y, w.min(width), h.min(height)));
+            }
         }
+
+        if draw_banner {
+            if self.banner.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
+                std::mem::forget(self.banner.take());
+                self.banner = Buffers::new(host, format, scale, BANNER_W, BANNER_H);
+                self.banner_failed = self.banner.is_none();
+                self.compile_changed = true;
+            }
+            if let Some(banner) = &mut self.banner {
+                if std::mem::take(&mut self.compile_changed) {
+                    banner.write_canvas(&paint_compile_banner(self.compile_making, self.compile_peak));
+                }
+                let bsize = (BANNER_W * scale, BANNER_H * scale);
+                let origin = banner_origin((width, height), bsize, scale, hud_box);
+                banner.copy_to(&list.list, back, (width, height), origin);
+            }
+        }
+
         self.cost += began.elapsed();
     }
+}
+
+/// How busy a core was between two reads of its (idle, kernel + user)
+/// counters, in percent. A core's counters can step back between two
+/// reads (seen on a Ryzen 7 7700): that reads as idle rather than making
+/// `clamp(0, negative)` panic on the submitting thread.
+fn busy_pct((pi, pt): (i64, i64), (ni, nt): (i64, i64)) -> f32 {
+    let span = nt - pt;
+    if span <= 0 {
+        return 0.0;
+    }
+    let di = (ni - pi).clamp(0, span) as f32;
+    ((1.0 - di / span as f32) * 100.0).clamp(0.0, 100.0)
 }
 
 #[cfg(test)]
@@ -987,64 +1181,51 @@ mod tests {
         }
     }
 
-    #[test]
-    fn video_memory_keeps_budget_capacity_and_usage_distinct() {
-        let lines = video_memory_lines(Some((17 << 30, 16 << 30)), Some(24 << 30), Some(1 << 29));
-        assert_eq!(lines, ["LOCAL 17.0 | BUDGET 16.0 GiB", "DED CAP 24.0 | SHARED 0.5 GiB"]);
-        let width = (BASE_W - 104 - 10) / 12;
-        let large = video_memory_lines(Some((512 << 30, 256 << 30)), Some(768 << 30), Some(128 << 30));
-        for line in large {
-            assert!(line.len() <= width as usize, "{line}");
-        }
-    }
 
-    #[test]
-    fn missing_video_memory_samples_stay_unknown() {
-        assert_eq!(
-            video_memory_lines(None, Some(0), Some(0)),
-            ["LOCAL N/A | BUDGET N/A GiB", "DED CAP 0.0 | SHARED 0.0 GiB"],
-        );
-        assert_eq!(
-            video_memory_lines(Some((0, 1 << 30)), None, None),
-            ["LOCAL 0.0 | BUDGET 1.0 GiB", "DED CAP N/A | SHARED N/A GiB"],
-        );
+    fn test_snapshot() -> Snapshot {
+        Snapshot {
+        fps: 32.0,
+        fg_mode: 4,
+        fg_enabled: true,
+        fg_out_fps: Some(64.0),
+        fg_loaded: 4,
+        fsr_version: 4,
+        render_size: [1920, 1080],
+        output_size: [3840, 2160],
+        frame_ms: 31.2,
+        gpu_ms: 28.7,
+        gpu_pct: 92,
+        submit_ms: 19.8,
+        low1_fps: 14.0,
+        max_ms: 95.0,
+        draws: 8903,
+        dropped: 0,
+        width: 2560,
+        height: 1440,
+        gpu_name: "AMD RADEON RX 9070 XT".into(),
+        vram_local: Some((11 << 30, 13 << 30)),
+        vram_dedicated: Some(16 << 30),
+        vram_shared: Some(4 << 30),
+        vram_rt_gb: 2.8,
+        vram_tex_gb: 3.5,
+        vram_buf_gb: 1.2,
+        vram_bvh_gb: 0.8,
+        vram_other: Some(3 << 30),
+        cpu_name: "AMD RYZEN 7 9800X3D".into(),
+        ram_name: "32GB DDR5-6000".into(),
+        cpu_pct: 34.0,
+        cores_pct: vec![60.0, 40.0, 90.0, 20.0],
+        proc_ram_gb: 32.4,
+        sys_ram_used_gb: 41.2,
+        sys_ram_total_gb: 61.4,
+        sys_commit_gb: 48.0,
+        history_ms: vec![28.0, 31.0, 85.0, 32.0],
+    }
     }
 
     #[test]
     fn a_box_is_painted() {
-        let snap = Snapshot {
-            fps: 32.0,
-            fg_mode: 4,
-            fg_enabled: true,
-            fg_out_fps: Some(64.0),
-            frame_ms: 31.2,
-            gpu_ms: 28.7,
-            gpu_pct: 92,
-            submit_ms: 19.8,
-            low1_fps: 14.0,
-            max_ms: 95.0,
-            draws: 8903,
-            dropped: 0,
-            width: 2560,
-            height: 1440,
-            gpu_name: "AMD RADEON RX 9070 XT".into(),
-            vram_local: Some((11 << 30, 13 << 30)),
-            vram_dedicated: Some(16 << 30),
-            vram_shared: Some(4 << 30),
-            vram_rt_gb: 2.8,
-            vram_tex_gb: 3.5,
-            vram_buf_gb: 1.2,
-            vram_bvh_gb: 0.8,
-            vram_other: Some(3 << 30),
-            cpu_name: "AMD RYZEN 7 9800X3D".into(),
-            cpu_pct: 34.0,
-            cores_pct: vec![60.0, 40.0, 90.0, 20.0],
-            proc_ram_gb: 32.4,
-            sys_ram_used_gb: 41.2,
-            sys_ram_total_gb: 61.4,
-            sys_commit_gb: 48.0,
-            history_ms: vec![28.0, 31.0, 85.0, 32.0],
-        };
+        let snap = test_snapshot();
         let canvas = paint_hud(&snap);
         for scale in [1u32, 2] {
             let (width, height) = size(scale);
@@ -1052,9 +1233,58 @@ mod tests {
             let packed = canvas.pack(scale, DXGI_FORMAT_R10G10B10A2_UNORM, pitch);
             assert_eq!(packed.len(), pitch * height as usize);
             let mut border = [0u8; 4];
-            encode(DXGI_FORMAT_R10G10B10A2_UNORM, BORDER, &mut border);
+            encode(DXGI_FORMAT_R10G10B10A2_UNORM, BG, &mut border);
             assert_eq!(&packed[0..4], &border);
         }
+    }
+
+    #[test]
+    fn memory_type_and_speed_come_from_smbios() {
+        // A DDR5 module rated 4800 MT/s running at 6000, an empty slot, the end.
+        let mut module = vec![0u8; 0x28];
+        module[..4].copy_from_slice(&[17, 0x28, 0x11, 0]);
+        module[0x0C..0x0E].copy_from_slice(&16384u16.to_le_bytes());
+        module[0x12] = 0x22;
+        module[0x15..0x17].copy_from_slice(&4800u16.to_le_bytes());
+        module[0x20..0x22].copy_from_slice(&6000u16.to_le_bytes());
+        let mut empty = vec![0u8; 0x28];
+        empty[..4].copy_from_slice(&[17, 0x28, 0x12, 0]);
+        let mut table = Vec::new();
+        for s in [&module, &empty] {
+            table.extend_from_slice(s);
+            table.extend_from_slice(b"DIMM 0\0\0");
+        }
+        table.extend_from_slice(&[127, 4, 0xFF, 0xFF, 0, 0]);
+        assert_eq!(memory_from_smbios(&table), (Some("DDR5"), 6000));
+        // No configured speed: the rated one.
+        module[0x20..0x22].copy_from_slice(&0u16.to_le_bytes());
+        let mut table = module.clone();
+        table.extend_from_slice(&[0, 0, 127, 4, 0, 0, 0, 0]);
+        assert_eq!(memory_from_smbios(&table), (Some("DDR5"), 4800));
+        assert_eq!(memory_from_smbios(&[]), (None, 0));
+    }
+
+    #[test]
+    fn upscaler_and_frame_generation_labels() {
+        let mut s = test_snapshot();
+        assert_eq!(upscale_labels(&s), ("1920X1080>3840X2160".to_owned(), "FSR4 PERF".to_owned()));
+        assert_eq!(fg_label(&s).0, "FG4 ML 64FPS");
+        (s.render_size, s.fsr_version) = ([2560, 1440], 3);
+        assert_eq!(upscale_labels(&s).1, "FSR3 QUALITY");
+        s.fsr_version = 0;
+        assert_eq!(upscale_labels(&s), ("2560X1440".to_owned(), "NATIVE".to_owned()));
+        (s.fg_mode, s.fg_out_fps) = (0, None);
+        assert_eq!(fg_label(&s).0, "FG4 WAITING");
+        s.fg_loaded = 0;
+        assert_eq!(fg_label(&s).0, "FG OFF");
+    }
+
+    #[test]
+    fn names_are_full_models_without_decorations() {
+        assert_eq!(short_name("AMD Ryzen 7 9800X3D 8-Core Processor"), "AMD RYZEN 7 9800X3D");
+        assert_eq!(short_name("Intel(R) Core(TM) i5-10400F CPU @ 2.90GHz"), "INTEL CORE I5-10400F");
+        assert_eq!(short_name("AMD Radeon RX 9070 XT"), "AMD RADEON RX 9070 XT");
+        assert_eq!(short_name("Intel(R) Arc(TM) A770 Graphics"), "INTEL ARC A770 GRAPHICS");
     }
 
     #[test]
@@ -1065,5 +1295,49 @@ mod tests {
         let c = b.since(a, 10.0);
         assert_eq!((c[0], c[1]), (2.0, 2.0));
     }
+
+    #[test]
+    fn panel_origin_places_in_requested_corner() {
+        assert_eq!(panel_origin(Corner::TopLeft, (1920, 1080), (540, 354)), (0, 0));
+        assert_eq!(panel_origin(Corner::TopRight, (1920, 1080), (540, 354)), (1380, 0));
+        assert_eq!(panel_origin(Corner::BottomLeft, (1920, 1080), (540, 354)), (0, 726));
+        assert_eq!(panel_origin(Corner::BottomRight, (1920, 1080), (540, 354)), (1380, 726));
+        assert_eq!(panel_origin(Corner::TopRight, (300, 200), (540, 354)), (0, 0));
+    }
+
+    #[test]
+    fn shader_compile_banner_paints_and_avoids_hud_overlap() {
+        let canvas = paint_compile_banner(120, 400);
+        let pitch = (BANNER_W * 4).next_multiple_of(256) as usize;
+        let packed = canvas.pack(1, DXGI_FORMAT_R8G8B8A8_UNORM, pitch);
+        assert_eq!(packed.len(), pitch * BANNER_H as usize);
+        // On 1080p with top-right HUD (1380..1920), top-center (720..1200) does not overlap.
+        assert_eq!(
+            banner_origin((1920, 1080), (BANNER_W, BANNER_H), 1, Some((1380, 0, 540, 354))),
+            (720, 12),
+        );
+        // On 720p with top-right HUD (740..1280), top-center (400..880) overlaps -> moves to bottom.
+        assert_eq!(
+            banner_origin((1280, 720), (BANNER_W, BANNER_H), 1, Some((740, 0, 540, 354))),
+            (400, 720 - BANNER_H - 12),
+        );
+    }
 }
 
+#[cfg(test)]
+mod busy_tests {
+    use super::busy_pct;
+
+    #[test]
+    fn busy_is_the_share_of_time_not_idle() {
+        assert_eq!(busy_pct((0, 0), (25, 100)), 75.0);
+        assert_eq!(busy_pct((0, 0), (100, 100)), 0.0);
+    }
+
+    #[test]
+    fn counters_that_step_back_do_not_panic() {
+        assert_eq!(busy_pct((10, 156_250), (10, 0)), 0.0);
+        assert_eq!(busy_pct((500, 1_000), (400, 900)), 0.0);
+        assert_eq!(busy_pct((500, 1_000), (400, 1_100)), 100.0);
+    }
+}

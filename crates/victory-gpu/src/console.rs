@@ -26,19 +26,15 @@ impl Console {
         }
     }
 
-    /// Compute units of the GPU.
-    pub const fn compute_units(self) -> u32 {
-        match self {
-            Console::SeriesX => 52,
-            Console::SeriesS => 20,
-        }
-    }
-
     pub const fn name(self) -> &'static str {
         match self {
             Console::SeriesX => "Xbox Series X",
             Console::SeriesS => "Xbox Series S",
         }
+    }
+
+    pub const fn is_series_s(self) -> bool {
+        matches!(self, Console::SeriesS)
     }
 }
 

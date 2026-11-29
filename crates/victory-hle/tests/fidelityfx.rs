@@ -1,7 +1,6 @@
-//! The host's FidelityFX through our entry points, called as Grand Theft
-//! Auto VI calls the console's: the title's descriptions, console objects,
-//! one upscaling of a flat colour, the output read back. Needs the PC build
-//! (`VICTORY_FIDELITYFX_DIR`) and a host GPU; skipped without them.
+//! Exercise FidelityFX 4 Quality through the retail title's descriptions and
+//! console objects, then read back the upscaled colour. Requires a host
+//! GPU and `VICTORY_FIDELITYFX_DIR`.
 #![cfg(windows)]
 
 use std::ffi::c_void;
@@ -170,10 +169,9 @@ fn the_titles_upscaler_runs_on_the_host() {
             debug.iter().for_each(|d| d.EnableDebugLayer());
         }
     }
-    victory_hle::modules::fidelityfx::use_host_dir(Some(std::path::Path::new(&dir)));
+    victory_hle::modules::fidelityfx::use_host_dir(std::path::Path::new(&dir)).unwrap();
     let Some(host) = victory_gpu::external::host_device() else {
-        eprintln!("no host GPU; skipped");
-        return;
+        panic!("a FidelityFX directory was supplied but no native GPU is available");
     };
 
     // The title's import binding.
@@ -280,8 +278,13 @@ fn the_titles_upscaler_runs_on_the_host() {
         );
         out
     };
-    // The title's sizes on Series S (FSR 4 wrote zeros at 64x64 to 128x128).
-    let (render, output) = ([1280u32, 720], [1920u32, 1080]);
+    // Exercise FidelityFX Quality at a 4K output resolution.
+    let render = match std::env::var("VICTORY_FSR_TEST_PRESET").as_deref() {
+        Ok("balanced") => [2258u32, 1270],
+        Ok("performance") => [1920, 1080],
+        _ => [2560, 1440],
+    };
+    let output = [3840u32, 2160];
     let at = |size: [u32; 2], format, flags| make(texture(size[0].into(), size[1], format, flags));
     let target = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     let color = at(render, DXGI_FORMAT_R16G16B16A16_FLOAT, target);
@@ -317,12 +320,6 @@ fn the_titles_upscaler_runs_on_the_host() {
     const RENDER_TARGET: u32 = 0x4;
     const COPY_SOURCE: u32 = 0x800;
     let flat = [0.25f32, 0.5, 0.75, 1.0];
-    // Send wrapper for host D3D12 COM objects used inside `run_on_list` so this
-    // test exercises both direct lists and `VICTORY_THIN=1` deferred lists.
-    struct SendObj<T>(T);
-    // SAFETY: D3D12 devices and resources are free-threaded; each command list
-    // is translated by one worker thread at a time.
-    unsafe impl<T> Send for SendObj<T> {}
     for (i, (resource, value)) in [(color, flat), (upscaled, [0.0, 1.0, 0.0, 1.0])]
         .into_iter()
         .enumerate()
@@ -330,24 +327,16 @@ fn the_titles_upscaler_runs_on_the_host() {
         let at = D3D12_CPU_DESCRIPTOR_HANDLE {
             ptr: first.ptr + i * step,
         };
-        let host_clone = SendObj(host.clone());
-        let res_addr = resource as usize;
-        assert!(!matches!(
-            victory_gpu::external::run_on_list(list, move |exec_list| {
-                let (texture, state) =
-                    victory_gpu::external::host_texture(exec_list, res_addr as This, RENDER_TARGET)
-                        .unwrap();
-                assert_eq!(state, RENDER_TARGET);
-                // SAFETY: a live texture and our heap; the list is open.
-                unsafe { host_clone.0.CreateRenderTargetView(&texture, None, at) };
-                // SAFETY: an open list and the view just made.
-                victory_gpu::external::record(exec_list, |l| unsafe {
-                    l.ClearRenderTargetView(at, &value, None)
-                })
-                .unwrap();
-            }),
-            victory_gpu::external::ListRun::NoList
-        ));
+        victory_gpu::external::record(list, |l| {
+            let (texture, state) = l.texture(resource, RENDER_TARGET).unwrap();
+            assert_eq!(state, RENDER_TARGET);
+            // SAFETY: our heap, a live texture, and an open list.
+            unsafe {
+                host.CreateRenderTargetView(&texture, None, at);
+                l.commands().ClearRenderTargetView(at, &value, None);
+            }
+        })
+        .unwrap();
     }
 
     // The title's context: HDR, inverted depth, auto exposure; its device;
@@ -376,6 +365,46 @@ fn the_titles_upscaler_runs_on_the_host() {
     let mut context = null_mut();
     assert_eq!(create(&mut context, &mut upscale.header, null()), 0);
     assert!(!context.is_null());
+
+    #[repr(C)]
+    struct RatioQuery {
+        header: Header,
+        quality: u32,
+        ratio: *mut f32,
+    }
+    let mut ratio = 0.0;
+    let mut ratio_query = RatioQuery {
+        header: header(0x1_0002),
+        quality: 0,
+        ratio: &mut ratio,
+    };
+    assert_eq!(query(&mut context, &mut ratio_query.header), 0);
+    assert_eq!(ratio, 1.0);
+    ratio_query.quality = 1;
+    assert_eq!(query(&mut context, &mut ratio_query.header), 0);
+    assert_eq!(ratio, 1.5);
+
+    #[repr(C)]
+    struct RenderResolution {
+        header: Header,
+        display: [u32; 2],
+        quality: u32,
+        width: *mut u32,
+        height: *mut u32,
+    }
+    let (mut render_width, mut render_height) = (0, 0);
+    let mut resolution = RenderResolution {
+        header: header(0x1_0003),
+        display: output,
+        quality: 1,
+        width: &mut render_width,
+        height: &mut render_height,
+    };
+    for (mode, expected) in [(1, [2560, 1440]), (2, [2258, 1270]), (3, [1920, 1080])] {
+        resolution.quality = mode;
+        assert_eq!(query(&mut context, &mut resolution.header), 0);
+        assert_eq!([render_width, render_height], expected);
+    }
 
     // Its queries: phase count, the first jitter offset, memory.
     let mut phases = 0;
@@ -461,6 +490,9 @@ fn the_titles_upscaler_runs_on_the_host() {
     eprintln!("provider {:#x} {:?}", provider.id, unsafe {
         std::ffi::CStr::from_ptr(provider.name)
     });
+    // FSR 4.1.2 where the SDK offers it for this card, FSR 3.1 otherwise.
+    let name = unsafe { std::ffi::CStr::from_ptr(provider.name) }.to_bytes();
+    assert!(name.starts_with(b"4.1.2") || name.starts_with(b"3.1."));
     // Two frames: the first resets the history.
     for reset in [1, 0] {
         upscaling.reset = reset;
@@ -501,67 +533,65 @@ fn the_titles_upscaler_runs_on_the_host() {
         .unwrap();
         buffer.unwrap()
     };
-    let readback_clone = SendObj(readback.clone());
-    let upscaled_addr = upscaled as usize;
-    assert!(!matches!(
-        victory_gpu::external::run_on_list(list, move |exec_list| {
-            let (texture, state) =
-                victory_gpu::external::host_texture(exec_list, upscaled_addr as This, COPY_SOURCE)
-                    .unwrap();
-            assert_eq!(state, COPY_SOURCE);
-            victory_gpu::external::record(exec_list, |l| {
-                let to = D3D12_TEXTURE_COPY_LOCATION {
-                    // SAFETY: borrowed; the location never releases it.
-                    pResource: unsafe { std::mem::transmute_copy(&readback_clone.0) },
-                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                            Offset: 0,
-                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                                Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
-                                Width: output[0],
-                                Height: output[1],
-                                Depth: 1,
-                                RowPitch: pitch as u32,
-                            },
-                        },
+    victory_gpu::external::record(list, |l| {
+        let (texture, state) = l.texture(upscaled, COPY_SOURCE).unwrap();
+        assert_eq!(state, COPY_SOURCE);
+        let to = D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: borrowed; the location never releases it.
+            pResource: unsafe { std::mem::transmute_copy(&readback) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+                        Width: output[0],
+                        Height: output[1],
+                        Depth: 1,
+                        RowPitch: pitch as u32,
                     },
-                };
-                let from = D3D12_TEXTURE_COPY_LOCATION {
-                    // SAFETY: as above.
-                    pResource: unsafe { std::mem::transmute_copy(&texture) },
-                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                        SubresourceIndex: 0,
-                    },
-                };
-                // SAFETY: an open list and live resources.
-                unsafe { l.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
-            })
-            .unwrap();
-        }),
-        victory_gpu::external::ListRun::NoList
-    ));
+                },
+            },
+        };
+        let from = D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: as above.
+            pResource: unsafe { std::mem::transmute_copy(&texture) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                SubresourceIndex: 0,
+            },
+        };
+        // SAFETY: an open list and live resources.
+        unsafe { l.commands().CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+    })
+    .unwrap();
     slot::<extern "system" fn(This) -> i32>(list, 0x48)(list);
     slot::<extern "system" fn(This, u32, *const This)>(queue, 0x50)(queue, 1, &list);
 
-    // Wait for the submitted list via a console fence (async submission / late wait).
-    type MakeFence = extern "system" fn(This, u64, u32, *const Iid, *mut This) -> i32;
+    // This build normally submits ahead. The fixture requested the older
+    // queue interface and can wait for its real guest-visible fence here.
     let mut fence = null();
+    let make_fence =
+        slot::<extern "system" fn(This, u64, u32, *const Iid, *mut This) -> i32>(device, 0x120);
     assert_eq!(
-        slot::<MakeFence>(device, 0x120)(device, 0, 0, &iid(&ID3D12Fence::IID), &mut fence),
+        make_fence(device, 0, 0, &iid(&ID3D12Fence::IID), &mut fence),
         0
     );
     assert_eq!(
         slot::<extern "system" fn(This, This, u64) -> i32>(queue, 0x70)(queue, fence, 1),
         0
     );
-    assert_eq!(
-        slot::<extern "system" fn(This, u64, *mut c_void) -> i32>(fence, 0x48)(fence, 1, null_mut()),
-        0
-    );
+    let completed = slot::<extern "system" fn(This) -> u64>(fence, 0x40);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while completed(fence) < 1 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for GPU readback"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
 
-    // SAFETY: the list ran (fenced above).
+    // SAFETY: the list ran (submissions are waited for).
     let pixels = unsafe {
         let mut mapped = null_mut();
         readback.Map(0, None, Some(&mut mapped)).unwrap();
@@ -594,8 +624,8 @@ fn the_titles_upscaler_runs_on_the_host() {
         pixels[..16].iter().map(|&h| half(h)).collect::<Vec<_>>()
     );
     for (i, pixel) in pixels.chunks(4).enumerate() {
-        let rgb: Vec<f32> = pixel[..3].iter().map(|&h| half(h)).collect();
-        for (c, (&got, &want)) in rgb.iter().zip(&flat).enumerate() {
+        for (c, (&channel, &want)) in pixel[..3].iter().zip(&flat).enumerate() {
+            let got = half(channel);
             assert!(
                 (got - want).abs() < 0.05,
                 "pixel {i} channel {c}: {got}, not {want}"

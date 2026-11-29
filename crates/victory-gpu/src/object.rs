@@ -71,16 +71,6 @@ pub(crate) extern "system" fn add_ref(this: This) -> u32 {
     unsafe { &*this }.refs.fetch_add(1, Ordering::Relaxed) + 1
 }
 
-/// Adds a reference only while the object is still alive (`refs > 0`), so a
-/// lookup under a table lock never resurrects an object whose last release is
-/// already running.
-pub(crate) fn add_ref_alive(this: This) -> bool {
-    // SAFETY: `this` is one of our objects, held in a table until its drop removes it.
-    let refs = &unsafe { &*this }.refs;
-    refs.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n > 0).then(|| n + 1))
-        .is_ok()
-}
-
 pub(crate) extern "system" fn release(this: This) -> u32 {
     // SAFETY: `this` is one of our objects.
     let refs = &unsafe { &*this }.refs;
@@ -231,15 +221,38 @@ pub(crate) const fn d3d12_object<const N: usize>(mut f: [*const (); N]) -> [*con
     f
 }
 
+/// The most UTF-16 units [`set_name`] reads: 2 KiB. D3D12 names are short
+/// debug strings, so no real one comes near this; the bound is what keeps a
+/// stale or unterminated name pointer from walking memory without end.
+const MAX_NAME_UNITS: usize = 1024;
+
 /// The object methods' name setter: names only reach our log.
 pub(crate) extern "system" fn set_name(this: This, name: *const u16) -> HRESULT {
     let name = if name.is_null() {
         String::new()
     } else {
-        // SAFETY: a non-null name is NUL-terminated UTF-16.
-        let len = (0..).take_while(|&i| unsafe { *name.add(i) } != 0).count();
-        // SAFETY: `len` units were just read.
-        String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(name, len) })
+        // The title passes a NUL-terminated UTF-16 string, but the pointer
+        // may have gone stale by now. `read_there` touches only mapped
+        // memory and reports how much of it it could read: no unsafe here,
+        // and a bad pointer costs an empty name in our log instead of
+        // faulting inside the title's call.
+        let mut bytes = [0u8; MAX_NAME_UNITS * 2];
+        let got = crate::host::read_there(name.cast(), &mut bytes);
+        let units: Vec<u16> = bytes[..got & !1]
+            .chunks_exact(2)
+            .map(|unit| u16::from_le_bytes([unit[0], unit[1]]))
+            .collect();
+        match units.iter().position(|&unit| unit == 0) {
+            Some(end) => String::from_utf16_lossy(&units[..end]),
+            // Nothing readable, or the readable memory ended before the
+            // string did: no name we can use.
+            None if got < bytes.len() => {
+                tracing::debug!(object = ?this, "object name unreadable");
+                String::new()
+            }
+            // Longer than any real name: keep what the bound allows.
+            None => String::from_utf16_lossy(&units),
+        }
     };
     tracing::debug!(object = ?this, %name, "named");
     S_OK
@@ -298,15 +311,35 @@ const MAX_SLOTS: usize = 160;
 static REPORTED: [[AtomicBool; MAX_SLOTS]; KINDS.len()] =
     [const { [const { AtomicBool::new(false) }; MAX_SLOTS] }; KINDS.len()];
 
+/// The four registers a win64 method call carries its first arguments in,
+/// as hex. A report of an unexpected slot can then tell a call passing an
+/// interface GUID or a module address from one passing flags, a count or an
+/// out pointer, without a local patch to this stub.
+fn argument_text(args: [usize; 4]) -> String {
+    format!(
+        "{:#x} {:#x} {:#x} {:#x}",
+        args[0], args[1], args[2], args[3]
+    )
+}
+
 /// Logged once per slot, with the caller's offset in its module (the title
-/// image for title calls). Wrong for a slot that returns a value instead of
-/// an `HRESULT`.
-extern "system" fn missing<const KIND: usize, const SLOT: usize>() -> HRESULT {
+/// image for title calls) and the four argument registers. Wrong for a slot
+/// that returns a value instead of an `HRESULT`; and a call made with fewer
+/// real arguments shows whatever its registers held (on win64 all four are
+/// registers, so reading them never touches the caller's stack).
+extern "system" fn missing<const KIND: usize, const SLOT: usize>(
+    this: This,
+    second: usize,
+    third: usize,
+    fourth: usize,
+) -> HRESULT {
     if !REPORTED[KIND][SLOT].swap(true, Ordering::Relaxed) {
+        let args = argument_text([this as usize, second, third, fourth]);
         tracing::warn!(
             object = KINDS[KIND],
             slot = format_args!("{:#x}", SLOT * 8),
             caller = caller(),
+            args = %args,
             "method not implemented"
         );
     }
@@ -526,6 +559,14 @@ mod tests {
             assert_eq!(set_private_data(this, &id, 1, b"a".as_ptr()), S_OK);
         }
         assert_eq!(release_boxed::<OwnedObject>(this), 0);
+    }
+
+    #[test]
+    fn unimplemented_calls_report_their_argument_registers() {
+        assert_eq!(
+            argument_text([0x1234_0000, 0x0, 0xdead_beef_cafe, 0xffff_ffff_ffff_fff6]),
+            "0x12340000 0x0 0xdeadbeefcafe 0xfffffffffffffff6"
+        );
     }
 
     #[test]

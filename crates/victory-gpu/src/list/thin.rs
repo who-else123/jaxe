@@ -166,6 +166,60 @@ static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
 static WORK: Condvar = Condvar::new();
 /// Lists of ours nobody uses, closed.
 static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+const BACKS_MOST: usize = 512;
+
+/// Active worker count translating thin recordings; unbounded during normal
+/// operation, throttled during low commit or Shared GPU spikes so 4+ command
+/// allocators never expand simultaneously into `E_OUTOFMEMORY`.
+static ACTIVE_WORKERS: Mutex<usize> = Mutex::new(0);
+static WORKER_DONE: Condvar = Condvar::new();
+
+struct WorkPermit(bool);
+
+impl WorkPermit {
+    fn acquire() -> Self {
+        let cap = crate::host::recording_concurrency_cap();
+        if cap == usize::MAX {
+            return WorkPermit(false);
+        }
+        let mut active = ACTIVE_WORKERS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut spins = 0u32;
+        while *active >= cap && spins < 2 {
+            spins += 1;
+            let (guard, _) = WORKER_DONE
+                .wait_timeout(active, std::time::Duration::from_millis(15))
+                .unwrap_or_else(|e| e.into_inner());
+            active = guard;
+            if *active < crate::host::recording_concurrency_cap() {
+                break;
+            }
+        }
+        *active += 1;
+        WorkPermit(true)
+    }
+}
+
+impl Drop for WorkPermit {
+    fn drop(&mut self) {
+        if self.0 {
+            let mut active = ACTIVE_WORKERS.lock().unwrap_or_else(|e| e.into_inner());
+            *active = active.saturating_sub(1);
+            WORKER_DONE.notify_all();
+        }
+    }
+}
+
+pub(crate) fn trim_backs(keep: usize) {
+    let gone: Vec<usize> = {
+        let mut backs = held(&BACKS);
+        let n = backs.len().saturating_sub(keep);
+        backs.drain(..n).collect()
+    };
+    for ptr in gone {
+        // SAFETY: pointers in `BACKS` are owned boxed `List`s.
+        unsafe { drop(Box::from_raw(ptr as *mut List)) };
+    }
+}
 /// Since the last line of the log: streams handed over; calls translated and
 /// the microseconds that took (all threads), recordings translated, and
 /// recordings let go of in the middle.
@@ -187,47 +241,15 @@ pub(crate) struct Recording {
     abandoned: AtomicBool,
 }
 
-/// A host-side callback recorded into a thin command list to run in exact
-/// command-list order on its backing host list (`Recording::back`).
-pub(crate) type ExternalOp = Box<dyn FnOnce(This) + Send>;
-
-/// Whether `this` is a thin command list (records into a deferred stream).
-pub(crate) fn is_thin(this: This) -> bool {
-    if this.is_null() {
-        return false;
-    }
-    // SAFETY: the title passes one of our lists.
-    unsafe { (*this.cast::<List>()).thin.recording.is_some() }
-}
-
-/// Enqueues `op` onto a thin command list so it executes in exact command-list
-/// order on the backing host list. Returns `false` if `this` is not an open
-/// thin list.
-pub(crate) fn enqueue_external(this: This, op: ExternalOp) -> bool {
-    if this.is_null() {
-        return false;
-    }
-    let front = front(this);
-    if front.closed {
-        return false;
-    }
-    let Some(recording) = &front.recording else {
-        return false;
-    };
-    held(&recording.inner).externals.push_back(op);
-    front.put(EXTERNAL, &[]);
-    true
-}
-
 #[derive(Default)]
 struct Inner {
     chunks: VecDeque<Vec<u64>>,
     /// Streams translated (commands may name places in them until the end).
     kept: Vec<Vec<u64>>,
-    /// External host callbacks queued via [`enqueue_external`], consumed in FIFO order.
-    externals: VecDeque<ExternalOp>,
     /// It is among [`READY`] or being translated.
     scheduled: bool,
+    /// The title needs the open back list for a synchronous host API call.
+    waiting_for_back: bool,
     /// The list of ours (0: none yet).
     back: usize,
     /// That list was closed by the stream.
@@ -265,10 +287,21 @@ impl Recording {
     /// Translates what there is.
     fn run(&self) {
         loop {
+            let _permit = WorkPermit::acquire();
+            let need_list = held(&self.inner).back == 0;
+            if need_list
+                && crate::host::emergency_pressure()
+                && let Some(host) = crate::host::host()
+            {
+                host.maybe_emergency_reclaim("thin recording back_list pressure");
+            }
             let (chunk, back) = {
                 let mut inner = held(&self.inner);
                 let Some(chunk) = inner.chunks.pop_front() else {
                     inner.scheduled = false;
+                    if inner.waiting_for_back {
+                        self.moved.notify_all();
+                    }
                     return;
                 };
                 if inner.back == 0 {
@@ -277,12 +310,7 @@ impl Recording {
                 (chunk, inner.back as This)
             };
             let began = std::time::Instant::now();
-            let (calls, closed) = translate(
-                back,
-                &chunk,
-                || self.abandoned.load(Acquire),
-                || held(&self.inner).externals.pop_front(),
-            );
+            let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
             STATS[0].fetch_add(calls, Relaxed);
             STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
             let mut inner = held(&self.inner);
@@ -311,7 +339,15 @@ impl Drop for Recording {
                 STATS[3].fetch_add(1, Relaxed);
                 super::close(inner.back as This);
             }
-            held(&BACKS).push(inner.back);
+            let limit = if crate::host::emergency_pressure() { 2 } else { BACKS_MOST };
+            let mut backs = held(&BACKS);
+            if backs.len() < limit {
+                backs.push(inner.back);
+            } else {
+                drop(backs);
+                // SAFETY: owned boxed `List`.
+                unsafe { drop(Box::from_raw(inner.back as *mut List)) };
+            }
         }
     }
 }
@@ -403,6 +439,31 @@ fn front<'a>(this: This) -> &'a mut Front {
     // SAFETY: the title passes one of our lists; a list is recorded by one
     // thread at a time.
     unsafe { &mut (*this.cast_mut().cast::<List>()).thin }
+}
+
+/// Lets a host API record at the current position of the title's open list.
+/// The caller is the sole writer of this list until its API call returns.
+/// Only preceding chunks of this recording have to finish translation.
+pub(crate) fn for_external(this: This) -> Option<This> {
+    if this.is_null() {
+        return None;
+    }
+    if super::host_list(this).is_some() {
+        return Some(this);
+    }
+    let front = front(this);
+    if front.closed {
+        return None;
+    }
+    front.hand_over();
+    let recording = front.recording.as_ref()?;
+    let mut inner = held(&recording.inner);
+    if inner.scheduled {
+        inner.waiting_for_back = true;
+        inner = recording.moved.wait_while(inner, |i| i.scheduled).unwrap_or_else(|e| e.into_inner());
+        inner.waiting_for_back = false;
+    }
+    (inner.back != 0).then_some(inner.back as This)
 }
 
 /// An argument as a word.
@@ -508,7 +569,6 @@ const TARGETS: u64 = after(13);
 const CLEAR_RTV: u64 = after(14);
 const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
-const EXTERNAL: u64 = after(17);
 
 /// The bytes of `count` things at `items` (none if null).
 fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
@@ -720,12 +780,7 @@ extern "system" fn copy_texture_region_x(
 
 /// Makes the calls of a stream on `list`: how many, and whether the last one
 /// closed it. Once `left` says so only what must not be lost is done.
-fn translate(
-    list: This,
-    stream: &[u64],
-    left: impl Fn() -> bool,
-    mut next_external: impl FnMut() -> Option<ExternalOp>,
-) -> (u64, bool) {
+fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut skip = left();
     while i < stream.len() {
@@ -742,15 +797,6 @@ fn translate(
             // SAFETY: a list of ours.
             let uploads = unsafe { &(*list.cast::<List>()).uploads };
             held(uploads).push(block);
-            continue;
-        }
-        if op == EXTERNAL {
-            // Always pop to stay in FIFO sync with the stream; skip running if abandoned.
-            if let Some(work) = next_external()
-                && !skip
-            {
-                work(list);
-            }
             continue;
         }
         if skip && op != CLOSE && op != RESET {
@@ -963,46 +1009,5 @@ mod tests {
         assert_eq!(slot[1], 99);
         assert_eq!(kept[1], 2);
         assert_eq!(record(0), [0; RECORD]);
-    }
-
-    /// External callbacks run in FIFO order on the backing list and are
-    /// dropped without running when a recording is abandoned.
-    #[test]
-    fn external_ops_run_in_order_and_drop_when_abandoned() {
-        let log = Arc::new(Mutex::new(Vec::<u32>::new()));
-        let rec = Arc::new(Recording::new(0));
-        let mut f = Front::default();
-        f.recording = Some(rec.clone());
-        for id in [1u32, 2] {
-            let log = log.clone();
-            held(&rec.inner).externals.push_back(Box::new(move |_| log.lock().unwrap().push(id)));
-            f.put(EXTERNAL, &[]);
-        }
-        let s = std::mem::take(&mut f.words);
-        let (calls, closed) = translate(std::ptr::null(), &s, || false, || held(&rec.inner).externals.pop_front());
-        assert_eq!((calls, closed), (2, false));
-        assert_eq!(*log.lock().unwrap(), vec![1, 2]);
-        assert!(held(&rec.inner).externals.is_empty());
-
-        // Abandoned: callback is popped and dropped, never executed.
-        let dropped = Arc::new(AtomicBool::new(false));
-        struct DropFlag(Arc<AtomicBool>);
-        impl Drop for DropFlag {
-            fn drop(&mut self) {
-                self.0.store(true, Relaxed);
-            }
-        }
-        let flag = DropFlag(dropped.clone());
-        let ran = Arc::new(AtomicBool::new(false));
-        let ran2 = ran.clone();
-        held(&rec.inner).externals.push_back(Box::new(move |_| {
-            let _keep = &flag;
-            ran2.store(true, Relaxed);
-        }));
-        f.put(EXTERNAL, &[]);
-        let s = std::mem::take(&mut f.words);
-        translate(std::ptr::null(), &s, || true, || held(&rec.inner).externals.pop_front());
-        assert!(!ran.load(Relaxed));
-        assert!(dropped.load(Relaxed));
     }
 }

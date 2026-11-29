@@ -95,7 +95,8 @@ struct Adopted {
     start: u64,
     count: usize,
     slots: &'static [AtomicU8],
-    chunks: &'static [AtomicU8],
+    slots_words: &'static [AtomicU64],
+    chunks_words: &'static [AtomicU64],
     writers: &'static [AtomicUsize],
 }
 
@@ -114,18 +115,28 @@ fn adopt_now(start: u64, count: u32) -> bool {
         return false;
     }
     let count = count as usize;
-    let leak = |n: usize| -> &'static [AtomicU8] { Box::leak((0..n).map(|_| AtomicU8::new(0)).collect()) };
+    let chunks_len = count.div_ceil(CHUNK);
+    // Back both byte maps with 8-byte-aligned AtomicU64 arrays so `take()`
+    // can scan and clear 8 bytes per atomic op while patched stores keep
+    // writing individual bytes into the same memory.
+    let leak_words = |bytes: usize| -> (&'static [AtomicU8], &'static [AtomicU64]) {
+        let words: &'static [AtomicU64] = Box::leak((0..bytes.div_ceil(8)).map(|_| AtomicU64::new(0)).collect());
+        // SAFETY: `AtomicU64` has size 8 and alignment 8; `AtomicU8` has size 1
+        // and alignment 1. The leaked slice has at least `bytes` valid zeroed bytes.
+        let as_bytes = unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<AtomicU8>(), bytes) };
+        (as_bytes, words)
+    };
     // (Never freed: a store of the title's may be marking while the heap
     // goes; a few MB at most.)
-    let slots = leak(count);
-    let chunks = leak(count.div_ceil(CHUNK));
+    let (slots, slots_words) = leak_words(count);
+    let (chunks, chunks_words) = leak_words(chunks_len);
     let writers: &'static [AtomicUsize] = Box::leak((0..(count * 32).div_ceil(1 << 16)).map(|_| AtomicUsize::new(0)).collect());
     MARKS.slots.store(slots.as_ptr().cast_mut(), Release);
     MARKS.chunks.store(chunks.as_ptr().cast_mut(), Release);
     MARKS.start.store(start, Release);
     // Last: a store that sees a length sees the rest.
     MARKS.len.store(count as u64 * 32, Release);
-    *adopted = Some(Adopted { start, count, slots, chunks, writers });
+    *adopted = Some(Adopted { start, count, slots, slots_words, chunks_words, writers });
     tracing::info!(
         start = format_args!("{start:#x}"),
         count,
@@ -182,24 +193,45 @@ pub(crate) fn take(start: u64) -> Option<Vec<(u32, u32)>> {
     let began = std::time::Instant::now();
     let adopted = ADOPTED.read().unwrap_or_else(|e| e.into_inner());
     let a = adopted.as_ref().filter(|a| a.start == start)?;
-    let mut runs: Vec<(u32, u32)> = Vec::new();
+    let mut runs: Vec<(u32, u32)> = Vec::with_capacity(256);
     let mut n = 0u64;
-    for (c, chunk) in a.chunks.iter().enumerate() {
-        if chunk.load(Relaxed) == 0 {
+    let total_chunks = a.count.div_ceil(CHUNK);
+    const WORDS_PER_CHUNK: usize = CHUNK / 8;
+    for (cw_idx, cw_atomic) in a.chunks_words.iter().enumerate() {
+        if cw_atomic.load(Relaxed) == 0 {
             continue;
         }
         // Cleared before its slots are read: a mark set meanwhile sets it again.
-        chunk.swap(0, AcqRel);
-        let first = c * CHUNK;
-        for (i, slot) in a.slots[first..(first + CHUNK).min(a.count)].iter().enumerate() {
-            if slot.load(Relaxed) == 0 || slot.swap(0, AcqRel) == 0 {
-                continue;
+        let mut cw = cw_atomic.swap(0, AcqRel);
+        while cw != 0 {
+            let byte_off = (cw.trailing_zeros() >> 3) as usize;
+            cw &= !(0xffu64 << (byte_off * 8));
+            let c = cw_idx * 8 + byte_off;
+            if c >= total_chunks {
+                break;
             }
-            let index = (first + i) as u32;
-            n += 1;
-            match runs.last_mut() {
-                Some((at, len)) if *at + *len == index => *len += 1,
-                _ => runs.push((index, 1)),
+            let w_start = c * WORDS_PER_CHUNK;
+            let w_end = (w_start + WORDS_PER_CHUNK).min(a.slots_words.len());
+            for (wi, sw_atomic) in a.slots_words[w_start..w_end].iter().enumerate() {
+                if sw_atomic.load(Relaxed) == 0 {
+                    continue;
+                }
+                let mut sw = sw_atomic.swap(0, AcqRel);
+                let word_base = (w_start + wi) * 8;
+                while sw != 0 {
+                    let b = (sw.trailing_zeros() >> 3) as usize;
+                    sw &= !(0xffu64 << (b * 8));
+                    let slot_idx = word_base + b;
+                    if slot_idx >= a.count {
+                        break;
+                    }
+                    let index = slot_idx as u32;
+                    n += 1;
+                    match runs.last_mut() {
+                        Some((at, len)) if *at + *len == index => *len += 1,
+                        _ => runs.push((index, 1)),
+                    }
+                }
             }
         }
     }
@@ -293,16 +325,124 @@ pub(crate) fn to_check(frame: u64) -> Vec<usize> {
     out
 }
 
+/// Builds disjoint `(from, to, check)` ranges for `descriptor::sync_heaps`
+/// from the sorted, disjoint mark runs `(first, count)` and the fallback
+/// `pages`, trimming or dropping any marked run that overlaps a fallback page.
+/// Also returns the sorted, disjoint slot runs `(first, count)` that were
+/// taken by [`take`] and fall inside a fallback page so [`missed`] does not
+/// count them as unreported.
+pub(crate) fn plan_parts(
+    start: u64,
+    end: u64,
+    step: u64,
+    mirrored_count: u32,
+    runs: &[(u32, u32)],
+    pages: &[usize],
+    page_size: usize,
+) -> (Vec<(usize, usize, bool)>, Vec<(u32, u32)>) {
+    let start_usize = start as usize;
+    let end_usize = end as usize;
+    let step_usize = step as usize;
+    let mirrored = u64::from(mirrored_count);
+
+    let mut check_parts: Vec<(usize, usize)> = Vec::with_capacity(pages.len());
+    let mut check_slots: Vec<(u64, u64)> = Vec::with_capacity(pages.len());
+    for &page in pages {
+        let p_from = page.max(start_usize);
+        let p_to = page.saturating_add(page_size).min(end_usize);
+        if p_from >= p_to {
+            continue;
+        }
+        check_parts.push((p_from, p_to));
+        let c_first = ((p_from - start_usize) as u64).div_ceil(step);
+        let c_end = ((p_to - start_usize) as u64 / step).min(mirrored);
+        if c_first < c_end {
+            check_slots.push((c_first, c_end));
+        }
+    }
+    check_slots.sort_unstable_by_key(|&(first, _)| first);
+    let mut merged_checks: Vec<(u64, u64)> = Vec::with_capacity(check_slots.len());
+    for (c_first, c_end) in check_slots {
+        match merged_checks.last_mut() {
+            Some((_, prev_end)) if c_first <= *prev_end => {
+                *prev_end = (*prev_end).max(c_end);
+            }
+            _ => merged_checks.push((c_first, c_end)),
+        }
+    }
+
+    let mut parts: Vec<(usize, usize, bool)> = Vec::with_capacity(runs.len() + check_parts.len());
+    let mut taken_in_check: Vec<(u32, u32)> = Vec::new();
+    let mut ci = 0usize;
+    for &(first, n) in runs {
+        if n == 0 {
+            continue;
+        }
+        let mut cur = u64::from(first);
+        let r_end = cur + u64::from(n);
+        while ci < merged_checks.len() && merged_checks[ci].1 <= cur {
+            ci += 1;
+        }
+        while ci < merged_checks.len() && merged_checks[ci].0 < r_end {
+            let (c_first, c_end) = merged_checks[ci];
+            if cur < c_first {
+                let len = c_first - cur;
+                let from = start_usize + cur as usize * step_usize;
+                parts.push((from, from + len as usize * step_usize, false));
+            }
+            let ov_start = cur.max(c_first);
+            let ov_end = r_end.min(c_end);
+            if ov_start < ov_end {
+                let ov_first = ov_start as u32;
+                let ov_len = (ov_end - ov_start) as u32;
+                match taken_in_check.last_mut() {
+                    Some((prev_first, prev_len)) if u64::from(*prev_first) + u64::from(*prev_len) == ov_start => {
+                        *prev_len += ov_len;
+                    }
+                    _ => taken_in_check.push((ov_first, ov_len)),
+                }
+            }
+            cur = ov_end;
+            if c_end <= r_end {
+                ci += 1;
+            } else {
+                break;
+            }
+        }
+        if cur < r_end {
+            let len = r_end - cur;
+            let from = start_usize + cur as usize * step_usize;
+            parts.push((from, from + len as usize * step_usize, false));
+        }
+    }
+    for (p_from, p_to) in check_parts {
+        parts.push((p_from, p_to, true));
+    }
+    (parts, taken_in_check)
+}
+
+/// Whether `index` lies in `taken_in_check` (sorted, disjoint `(first, count)` runs).
+pub(crate) fn was_taken_in_check(taken_in_check: &[(u32, u32)], index: u32) -> bool {
+    let i = taken_in_check.partition_point(|&(first, _)| first <= index);
+    i > 0 && {
+        let (first, count) = taken_in_check[i - 1];
+        u64::from(index) < u64::from(first) + u64::from(count)
+    }
+}
+
+/// Whether the fallback warning for the `n`-th (0-based) missed view record
+/// since the start should be logged.
+#[inline]
+fn should_warn_missed(n: u64) -> bool {
+    n < 20 || n.is_power_of_two()
+}
+
 /// The fallback found slot `index` (at `handle`) with a new record: a view
 /// record that no mark told of is counted and said.
 pub(crate) fn missed(index: u32, handle: u64, view: bool, tabled: bool) {
     if !view {
         CHECKED[2].fetch_add(1, Relaxed);
         return;
-    }
-    if tabled {
-        // A draw read it through a table lately: the draw makes it anyway.
-        CHECKED[5].fetch_add(1, Relaxed);
     }
     let adopted = ADOPTED.read().unwrap_or_else(|e| e.into_inner());
     let Some(a) = adopted.as_ref() else { return };
@@ -311,20 +451,23 @@ pub(crate) fn missed(index: u32, handle: u64, view: bool, tabled: bool) {
         CHECKED[3].fetch_add(1, Relaxed);
         return;
     }
-    let n = CHECKED[1].fetch_add(1, Relaxed);
-    MISSED_ALL.fetch_add(1, Relaxed);
+    CHECKED[1].fetch_add(1, Relaxed);
+    if tabled {
+        // A draw read it through a table lately: the draw makes it anyway.
+        CHECKED[5].fetch_add(1, Relaxed);
+    }
+    let n = MISSED_ALL.fetch_add(1, Relaxed);
     let rip = a.writers.get(((handle - a.start) >> 16) as usize).map_or(0, |w| w.load(Relaxed));
-    let (base, size) = (IMAGE[0].load(Relaxed), IMAGE[1].load(Relaxed));
-    let writer = if rip >= base && rip < base + size { format!("title+{:#x}", rip - base) } else if rip != 0 { format!("{rip:#x} (not the title's)") } else { "not known (no fault on its block)".into() };
+    drop(adopted);
     {
         let mut by = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
-        *by.entry(writer.clone()).or_default() += 1;
+        *by.entry(rip).or_default() += 1;
     }
-    if n < 20 || n.is_power_of_two() {
+    if should_warn_missed(n) {
         tracing::warn!(
             slot = index,
             handle = format_args!("{handle:#x}"),
-            %writer,
+            writer = %writer_name(rip),
             "renderer port 2: a view record in the title's heap that no store told of (found by the fallback; made now)"
         );
     }
@@ -377,9 +520,15 @@ unsafe fn copied(to: *mut u8, from: *const u8, n: usize, real: usize) -> *mut u8
     let len = MARKS.len.load(Acquire);
     if len != 0 && n >= 4 {
         let start = MARKS.start.load(Relaxed);
-        let (lo, hi) = ((to as u64).max(start), (to as u64 + n as u64).min(start + len));
-        if lo < hi {
+        let to_u64 = to as u64;
+        let end_u64 = to_u64.saturating_add(n as u64);
+        let heap_end = start + len;
+        if to_u64 < heap_end && end_u64 > start {
+            let lo = to_u64.max(start);
+            let hi = end_u64.min(heap_end);
             COPIES[0].fetch_add(1, Relaxed);
+            let slots_ptr = MARKS.slots.load(Relaxed);
+            let chunks_ptr = MARKS.chunks.load(Relaxed);
             // Each slot whose first word now lies in the copy and is a view's.
             let mut slot = (lo - start).div_ceil(32);
             let mut marked = 0;
@@ -387,25 +536,22 @@ unsafe fn copied(to: *mut u8, from: *const u8, n: usize, real: usize) -> *mut u8
                 let at = start + slot * 32;
                 // SAFETY: just written by the copy, inside the heap.
                 if unsafe { (at as *const u32).read_unaligned() } == crate::descriptor::VIEW_TAG {
-                    mark_slot(slot as usize);
+                    let s = slot as usize;
+                    // SAFETY: the maps are leaked, as long as the length says.
+                    unsafe {
+                        (*slots_ptr.add(s)).store(1, Release);
+                        (*chunks_ptr.add(s / CHUNK)).store(1, Release);
+                    }
                     marked += 1;
                 }
                 slot += 1;
             }
-            COPIES[1].fetch_add(marked, Relaxed);
+            if marked > 0 {
+                COPIES[1].fetch_add(marked, Relaxed);
+            }
         }
     }
     out
-}
-
-/// Marks slot `slot` of the marked heap (in it: checked by the caller).
-#[inline]
-fn mark_slot(slot: usize) {
-    // SAFETY: the maps are leaked, as long as the length says.
-    unsafe {
-        (*MARKS.slots.load(Relaxed).add(slot)).store(1, Release);
-        (*MARKS.chunks.load(Relaxed).add(slot / CHUNK)).store(1, Release);
-    }
 }
 
 /// Our own calls' marks since the last line.
@@ -420,7 +566,18 @@ pub(crate) static CHECKED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// Since the start: view records the fallback found that no mark told of.
 static MISSED_ALL: AtomicU64 = AtomicU64::new(0);
 /// Since the start: the missed records by the place that last faulted on their block.
-static WRITERS: std::sync::Mutex<std::collections::BTreeMap<String, u64>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+static WRITERS: std::sync::Mutex<std::collections::BTreeMap<usize, u64>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn writer_name(rip: usize) -> String {
+    let (base, size) = (IMAGE[0].load(Relaxed), IMAGE[1].load(Relaxed));
+    if rip >= base && rip - base < size {
+        format!("title+{:#x}", rip - base)
+    } else if rip != 0 {
+        format!("{rip:#x} (not the title's)")
+    } else {
+        "not known (no fault on its block)".into()
+    }
+}
 /// Since the start: slots taken, of them marked by our calls; pages checked.
 static ALL: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
@@ -442,9 +599,10 @@ pub(crate) fn line(frames: f64) {
     }
     let writers = {
         let by = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
-        let mut v: Vec<(&String, &u64)> = by.iter().collect();
-        v.sort_by(|a, b| b.1.cmp(a.1));
-        v.iter().take(6).map(|(w, n)| format!("{w} {n}")).collect::<Vec<_>>().join(", ")
+        let mut v: Vec<_> = by.iter().map(|(&rip, &count)| (rip, count)).collect();
+        drop(by);
+        v.sort_by_key(|a| std::cmp::Reverse(a.1));
+        v.into_iter().take(6).map(|(rip, n)| format!("{} {n}", writer_name(rip))).collect::<Vec<_>>().join(", ")
     };
     tracing::info!(
         "renderer port 2 (VICTORY_PORT_DESCRIPTORS=1) per frame: {:.0} slots told (of them {:.0} marked by our calls, the rest by the title's {} patched stores) in {:.1} takings, {:.3} ms taking; \
@@ -475,6 +633,8 @@ pub(crate) fn line(frames: f64) {
 mod tests {
     use super::*;
 
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn marks_layout_is_what_the_stores_read() {
         assert_eq!(size_of::<Marks>(), victory_loader_marks_len());
@@ -493,6 +653,7 @@ mod tests {
     /// each, as runs; outside the heap nothing is marked.
     #[test]
     fn marked_slots_are_taken_once_as_runs() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let start = 0x1000_0000u64;
         assert!(adopt_now(start, 1000));
         assert!(adopted(start) && !adopted(start + 32));
@@ -500,20 +661,127 @@ mod tests {
             let a = ADOPTED.read().unwrap();
             let a = a.as_ref().unwrap();
             a.slots[slot].store(1, Release);
-            a.chunks[slot / CHUNK].store(1, Release);
+            // SAFETY: chunks_words backs the chunks byte array with sufficient length.
+            let chunks = unsafe {
+                std::slice::from_raw_parts(a.chunks_words.as_ptr().cast::<AtomicU8>(), a.count.div_ceil(CHUNK))
+            };
+            chunks[slot / CHUNK].store(1, Release);
         };
         store(5);
         mark(start + 6 * 32 + 7);
+        mark(start + 7 * 32);
+        mark(start + 8 * 32);
         mark(start + 300 * 32);
         store(999);
         mark(start - 32);
         mark(start + 1000 * 32);
-        assert_eq!(take(start).unwrap(), [(5, 2), (300, 1), (999, 1)]);
+        assert_eq!(take(start).unwrap(), [(5, 4), (300, 1), (999, 1)]);
         assert_eq!(take(start).unwrap(), []);
         assert!(take(start + 32).is_none());
         let_go(start);
         mark(start + 5 * 32);
         assert!(take(start).is_none());
         assert_eq!(MARKS.len.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn plan_parts_keeps_marked_runs_and_check_pages_disjoint() {
+        let start = 0x2000_0000u64;
+        let step = 32u64;
+        let page_size = 65536usize; // 2048 slots per page
+        let count = 8192u32;
+        let end = start + u64::from(count) * step;
+        let start_usize = start as usize;
+
+        // Pass fallback pages in wrap-around order (page 2, then page 1).
+        let pages = [start_usize + 2 * page_size, start_usize + page_size];
+        let runs = [
+            (100, 10),   // wholly before page 1
+            (2040, 15),  // straddles start of page 1 (2040..2048 kept, 2048..2055 in page 1)
+            (2060, 10),  // wholly inside page 1
+            (4090, 12),  // straddles page 1 / page 2 boundary (4090..4102 wholly inside merged checks)
+            (6140, 10),  // straddles end of page 2 (6140..6144 in page 2, 6144..6150 kept)
+        ];
+
+        let (parts, taken_in_check) = plan_parts(start, end, step, count, &runs, &pages, page_size);
+
+        let false_parts: Vec<(usize, usize)> = parts.iter().filter(|&&(_, _, check)| !check).map(|&(f, t, _)| (f, t)).collect();
+        let true_parts: Vec<(usize, usize)> = parts.iter().filter(|&&(_, _, check)| check).map(|&(f, t, _)| (f, t)).collect();
+
+        assert_eq!(
+            false_parts,
+            vec![
+                (start_usize + 100 * 32, start_usize + 110 * 32),
+                (start_usize + 2040 * 32, start_usize + 2048 * 32),
+                (start_usize + 6144 * 32, start_usize + 6150 * 32),
+            ]
+        );
+        assert_eq!(
+            true_parts,
+            vec![
+                (start_usize + 2 * page_size, start_usize + 3 * page_size),
+                (start_usize + page_size, start_usize + 2 * page_size),
+            ]
+        );
+
+        // Verify all parts are pairwise disjoint.
+        let mut all_ranges: Vec<(usize, usize)> = parts.iter().map(|&(f, t, _)| (f, t)).collect();
+        all_ranges.sort_unstable();
+        for w in all_ranges.windows(2) {
+            assert!(w[0].1 <= w[1].0, "overlapping parts: {:?} and {:?}", w[0], w[1]);
+        }
+
+        // Verify taken_in_check covers exact overlapping slots.
+        assert_eq!(taken_in_check, vec![(2048, 7), (2060, 10), (4090, 12), (6140, 4)]);
+        assert!(!was_taken_in_check(&taken_in_check, 2047));
+        assert!(was_taken_in_check(&taken_in_check, 2048));
+        assert!(was_taken_in_check(&taken_in_check, 2054));
+        assert!(!was_taken_in_check(&taken_in_check, 2055));
+        assert!(was_taken_in_check(&taken_in_check, 4096));
+        assert!(was_taken_in_check(&taken_in_check, 6143));
+        assert!(!was_taken_in_check(&taken_in_check, 6144));
+    }
+
+    #[test]
+    fn missed_counts_tabled_after_marked_and_keeps_global_warn_counter() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let start = 0x3000_0000u64;
+        assert!(adopt_now(start, 256));
+        for c in &CHECKED {
+            c.store(0, Relaxed);
+        }
+        MISSED_ALL.store(0, Relaxed);
+        WRITERS.lock().unwrap().clear();
+
+        // Slot 5 is marked: pending (CHECKED[3]) increments, tabled (CHECKED[5]) and missed (CHECKED[1], MISSED_ALL) do not.
+        mark(start + 5 * 32);
+        missed(5, start + 5 * 32, true, true);
+        assert_eq!(CHECKED[3].load(Relaxed), 1);
+        assert_eq!(CHECKED[1].load(Relaxed), 0);
+        assert_eq!(CHECKED[5].load(Relaxed), 0);
+        assert_eq!(MISSED_ALL.load(Relaxed), 0);
+
+        // Unmarked tabled view record increments both missed and tabled, plus MISSED_ALL.
+        missed(6, start + 6 * 32, true, true);
+        assert_eq!(CHECKED[1].load(Relaxed), 1);
+        assert_eq!(CHECKED[5].load(Relaxed), 1);
+        assert_eq!(MISSED_ALL.load(Relaxed), 1);
+
+        // Even after line() resets CHECKED[1], the global warn sequence continues past 20 without resetting.
+        for i in 7..28 {
+            missed(i, start + u64::from(i) * 32, true, false);
+        }
+        CHECKED[1].store(0, Relaxed);
+        let n_before = MISSED_ALL.load(Relaxed);
+        assert_eq!(n_before, 22);
+        assert!(!should_warn_missed(n_before));
+        missed(28, start + 28 * 32, true, false);
+        assert_eq!(CHECKED[1].load(Relaxed), 1);
+        assert_eq!(MISSED_ALL.load(Relaxed), 23);
+        assert!(should_warn_missed(32));
+        assert!(!should_warn_missed(33));
+
+        let_go(start);
+        WRITERS.lock().unwrap().clear();
     }
 }

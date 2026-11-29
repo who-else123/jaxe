@@ -10,6 +10,9 @@
 use std::alloc::{Layout, alloc, dealloc};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
+#[cfg(windows)]
+use std::os::windows::io::AsRawHandle;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
@@ -19,9 +22,10 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
     MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
-    MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
-    MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
-    SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
+    MEM_RESERVE_PLACEHOLDER, MEM_RESET, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS,
+    MapViewOfFile3, MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE,
+    SEC_COMMIT, SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree,
+    VirtualQueryEx,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
@@ -49,6 +53,12 @@ pub(crate) fn on_wine() -> bool {
 
 /// Standard memory the title has handed to the system.
 static TRANSFERRED: AtomicUsize = AtomicUsize::new(0);
+/// Exact bytes of physical-page sections currently owned by the title
+/// (`XMemAllocatePhysicalPages` / `Section::drop`), reported in
+/// `XMemGetWorkingSetStatistics` instead of host GPU VRAM commit.
+static TITLE_PHYSICAL_BYTES: AtomicUsize = AtomicUsize::new(0);
+/// Exact bytes of default-heap allocations currently owned by the title.
+static TITLE_HEAP_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 // Console additions to the host's flags.
 /// 2 MiB pages; the host reads this bit as large pages, which need a
@@ -84,6 +94,54 @@ fn address_range(flags: u64) -> (usize, usize) {
     (1 << 32, (1 << bits) - 1)
 }
 
+/// Address space below 4 GiB kept free for the title's 32-bit heap (185 MB,
+/// kind 0x42000, flags 7), reserved at start before host DLLs, drivers and
+/// overlays scatter allocations over the low 4 GiB. Without it the title's
+/// reservation failed on some PCs ("not enough memory resources", issue #2)
+/// and the title stopped before its first frame, every start.
+// ponytail: one fixed 192 MiB hold; size it from the title's request if another build asks for more.
+const LOW_HOLD: usize = 192 << 20;
+static LOW_HELD: std::sync::Mutex<Option<usize>> = std::sync::Mutex::new(None);
+
+/// Reserves [`LOW_HOLD`] below 4 GiB (above 64 KiB) for the title's 32-bit
+/// heap. Call once, as early as possible. `VICTORY_LOW_HOLD=0`: not.
+pub fn hold_low_address_space() {
+    use windows_sys::Win32::System::Memory::{MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc};
+    if std::env::var_os("VICTORY_LOW_HOLD").is_some_and(|v| v == "0") {
+        return;
+    }
+    let mut held = LOW_HELD.lock().unwrap_or_else(|e| e.into_inner());
+    if held.is_some() {
+        return;
+    }
+    // Lowest free 64 KiB-aligned stretch that fits, scanning up from 256 MiB
+    // (where the title's heap lands on a clean start), then from 64 KiB.
+    for start in [0x1000_0000usize, 0x1_0000] {
+        let mut at = start;
+        while at + LOW_HOLD <= u32::MAX as usize {
+            // SAFETY: a plain reservation at a fixed address, or nothing.
+            let p = unsafe { VirtualAlloc(at as *const c_void, LOW_HOLD, MEM_RESERVE, PAGE_NOACCESS) };
+            if !p.is_null() {
+                *held = Some(p as usize);
+                tracing::info!(at = format_args!("{:#x}", p as usize), mb = LOW_HOLD >> 20, "low address space held for the title's 32-bit heap");
+                return;
+            }
+            at += 16 << 20;
+        }
+    }
+    tracing::warn!("no low address space could be held for the title's 32-bit heap");
+}
+
+/// Gives back the held stretch so a 32-bit request can take it.
+fn release_low_hold() -> bool {
+    use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+    let Some(at) = LOW_HELD.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        return false;
+    };
+    // SAFETY: our own reservation, released whole.
+    unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) != 0 }
+}
+
 pub extern "system" fn XMemVirtualAlloc(
     base: *mut c_void,
     size: usize,
@@ -91,6 +149,10 @@ pub extern "system" fn XMemVirtualAlloc(
     flags: u64,
     protect: u32,
 ) -> *mut c_void {
+    // The title's 32-bit heap: the stretch held for it is let go just before.
+    if flags & ADDRESS_32BIT != 0 && base.is_null() {
+        release_low_hold();
+    }
     let (lowest, highest) = address_range(flags);
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
@@ -139,7 +201,7 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
-    let at = unsafe {
+    let allocate = |parameter: &mut MEM_EXTENDED_PARAMETER| unsafe {
         VirtualAlloc2(
             GetCurrentProcess(),
             base,
@@ -147,13 +209,19 @@ pub extern "system" fn XMemVirtualAlloc(
             kind,
             protect,
             if constrained {
-                &mut parameter
+                parameter
             } else {
                 std::ptr::null_mut()
             },
             constrained.into(),
         )
     };
+    let mut at = allocate(&mut parameter);
+    // A 32-bit request that found no room below 4 GiB: the guards there
+    // make way for it.
+    if at.is_null() && constrained && highest < FOUR_GIB {
+        at = low_guards::retry(size, || allocate(&mut parameter));
+    }
     if at.is_null() {
         let error = std::io::Error::last_os_error();
         if kind & MEM_COMMIT != 0 {
@@ -180,10 +248,7 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
     }
-    if !at.is_null() && base.is_null() {
-        victory_gpu::title_memory_reserved(at as usize, size, asked);
-    }
-    // (Grand Theft Auto VI asks for its 32-bit heap with kind 0x42000,
+    // (The Starry Studio's sandbox asks for its 32-bit heap with kind 0x42000,
     // without the 64 KiB page bits: not `placeholder` above, though the host
     // makes a placeholder of it all the same.)
     if !at.is_null() && constrained && kind & MEM_COMMIT == 0 && flags & ADDRESS_32BIT != 0 {
@@ -199,6 +264,7 @@ pub extern "system" fn XMemVirtualAlloc(
 /// each, with how much so far. (For placing it: memory the CPU reaches
 /// uncached or write-combined is memory it does not read.)
 fn note_protection(protect: u32, kind: u32, flags: u64, at: usize, size: usize) {
+    victory_gpu::title_memory_protection(at, size, protect);
     type Seen = std::collections::HashMap<(u32, u32, u64), (u64, usize)>;
     static SEEN: std::sync::Mutex<Option<Seen>> = std::sync::Mutex::new(None);
     let (n, bytes) = {
@@ -356,6 +422,7 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
         user.sub(HEADER)
             .cast::<[usize; 2]>()
             .write([layout.size(), layout.align()]);
+        TITLE_HEAP_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
         user.cast()
     }
 }
@@ -374,6 +441,7 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
         }
         let user = address.cast::<u8>();
         let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
+        TITLE_HEAP_BYTES.fetch_sub(size, Ordering::Relaxed);
         dealloc(
             user.sub(align),
             Layout::from_size_align_unchecked(size, align),
@@ -401,6 +469,10 @@ struct Section {
     window: std::sync::OnceLock<usize>,
     /// A bit per page: committed, as far as [`Section::window`] asked.
     committed: Box<[std::sync::atomic::AtomicU64]>,
+    /// File backing for `VICTORY_FILE_PHYSICAL=1`: keeps the mapping alive
+    /// and is removed on drop (and automatically on process exit via
+    /// `FILE_FLAG_DELETE_ON_CLOSE`).
+    backing: Option<(std::fs::File, PathBuf)>,
 }
 
 impl Section {
@@ -440,7 +512,8 @@ impl Section {
             if run == 0 {
                 continue; // another worker committed it meanwhile
             }
-            if !commit(base + page * PAGE, run * PAGE) {
+            let file_backed = self.backing.is_some();
+            if !commit(base + page * PAGE, run * PAGE, file_backed) {
                 return None;
             }
             for p in page..page + run {
@@ -468,7 +541,8 @@ impl Section {
         if lean() && done() {
             return true;
         }
-        if !counted(Call::Commit, || commit(base, len)) {
+        let file_backed = self.backing.is_some();
+        if !counted(Call::Commit, || commit(base, len, file_backed)) {
             return false;
         }
         for p in pages {
@@ -487,6 +561,7 @@ unsafe impl Sync for Section {}
 impl Drop for Section {
     fn drop(&mut self) {
         use windows_sys::Win32::System::Memory::UnmapViewOfFile;
+        TITLE_PHYSICAL_BYTES.fetch_sub(self.pages * PAGE, Ordering::Relaxed);
         if let Some(&base) = self.window.get()
             && base != 0
         {
@@ -500,6 +575,10 @@ impl Drop for Section {
         victory_gpu::title_memory_section_gone(self.handle as usize);
         // SAFETY: our handle; views keep the section alive on their own.
         unsafe { CloseHandle(self.handle) };
+        if let Some((file, path)) = self.backing.take() {
+            drop(file);
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 
@@ -654,44 +733,30 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
-    // A pagefile-backed section of `size` bytes, its pages committed when
-    // first mapped or written (`commit`): the title asks for 6.1
-    // GiB at once, which a busy host often cannot commit (error 1450).
-    // SAFETY: plain section creation.
-    let handle = unsafe {
-        CreateFileMappingW(
-            INVALID_HANDLE_VALUE,
-            std::ptr::null(),
-            // Under Wine a committed section is a sparse file, free until
-            // touched, and committing a reserved one page by page costs a
-            // wineserver request each that scans every range committed so
-            // far: commit it whole there.
-            PAGE_READWRITE | if on_wine() { SEC_COMMIT } else { SEC_RESERVE },
-            (size as u64 >> 32) as u32,
-            size as u32,
-            std::ptr::null(),
-        )
-    };
-    if handle.is_null() {
+    let Some((handle, backing)) = create_physical_section(size) else {
         let error = std::io::Error::last_os_error();
         tracing::warn!(n, %error, "XMemAllocatePhysicalPages failed");
         // SAFETY: checked non-null.
         unsafe { count.write(0) };
         return 0;
-    }
-    tracing::debug!(
+    };
+    let file_backed = backing.is_some();
+    tracing::info!(
         n,
+        mb = size >> 20,
         flags = format_args!("{flags:#x}"),
+        file_backed,
         "XMemAllocatePhysicalPages"
     );
-    // For the GPU side's in-place census: only a committed section can be
-    // opened as a host heap.
-    victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
+    // For the GPU side's in-place census: file-backed mappings have storage.
+    victory_gpu::title_memory_section(handle as usize, size as u64, on_wine() || file_backed);
+    TITLE_PHYSICAL_BYTES.fetch_add(size, Ordering::Relaxed);
     let section = Arc::new(Section {
         handle,
         pages: n,
         window: std::sync::OnceLock::new(),
         committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+        backing,
     });
     let mut table = page_table_mut();
     let first = table.next_page;
@@ -713,6 +778,228 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     1
 }
 
+/// Returns true if `dir`'s drive is backed by an NVMe storage bus
+/// (`STORAGE_ADAPTER_DESCRIPTOR.BusType == BusTypeNvme (17)`), queried without
+/// requiring administrator privileges (`dwDesiredAccess = 0`).
+/// Never returns true for SATA SSDs or HDDs.
+#[cfg(windows)]
+fn is_nvme_volume(dir: &std::path::Path) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+
+    let Some(drive) = dir.to_str().and_then(|s| {
+        let b = s.as_bytes();
+        (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':').then_some(b[0] as char)
+    }) else {
+        return false;
+    };
+    let vol: Vec<u16> = format!("\\\\.\\{drive}:\0").encode_utf16().collect();
+    // SAFETY: read-only metadata query on a drive handle with `dwDesiredAccess = 0`.
+    let handle = unsafe {
+        CreateFileW(
+            vol.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return false;
+    }
+    #[repr(C)]
+    struct StoragePropertyQuery {
+        property_id: u32,
+        query_type: u32,
+        additional: [u8; 4],
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct StorageAdapterDescriptor {
+        version: u32,
+        size: u32,
+        maximum_transfer_length: u32,
+        maximum_physical_pages: u32,
+        alignment_mask: u32,
+        adapter_uses_pio: u8,
+        adapter_scans_down: u8,
+        command_queueing: u8,
+        accelerated_transfer: u8,
+        bus_type: u8,
+        _pad: [u8; 3],
+        bus_major_version: u16,
+        bus_minor_version: u16,
+        srb_type: u8,
+        address_type: u8,
+        _tail: [u8; 16],
+    }
+    const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
+    const STORAGE_ADAPTER_PROPERTY: u32 = 1;
+    const PROPERTY_STANDARD_QUERY: u32 = 0;
+    const BUS_TYPE_NVME: u8 = 17;
+    let query = StoragePropertyQuery {
+        property_id: STORAGE_ADAPTER_PROPERTY,
+        query_type: PROPERTY_STANDARD_QUERY,
+        additional: [0; 4],
+    };
+    let mut desc = StorageAdapterDescriptor::default();
+    let mut returned = 0u32;
+    // SAFETY: valid input/output buffers and open volume handle.
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            (&raw const query).cast(),
+            size_of_val(&query) as u32,
+            (&raw mut desc).cast(),
+            size_of_val(&desc) as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    // SAFETY: closing the handle we just opened.
+    unsafe { CloseHandle(handle) };
+    ok != 0 && returned >= 25 && desc.bus_type == BUS_TYPE_NVME
+}
+
+#[cfg(not(windows))]
+fn is_nvme_volume(_dir: &std::path::Path) -> bool {
+    false
+}
+
+/// Resolves the target directory for `VICTORY_FILE_PHYSICAL`: prefers explicit
+/// `VICTORY_FILE_PHYSICAL_DIR`, then `LOCALAPPDATA` (typically fast system
+/// NVMe `C:`) over `VICTORY_CACHE_DIR` (which may live on a slower SATA SSD).
+fn file_physical_dir() -> PathBuf {
+    std::env::var_os("VICTORY_FILE_PHYSICAL_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("LOCALAPPDATA")
+                .map(|b| PathBuf::from(b).join("victory").join("physical"))
+        })
+        .or_else(|| std::env::var_os("TEMP").map(PathBuf::from))
+        .or_else(|| std::env::var_os("VICTORY_CACHE_DIR").map(PathBuf::from))
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
+}
+
+/// `VICTORY_FILE_PHYSICAL=1` (or `auto` on `<= 20 GiB` RAM hosts whose
+/// `LOCALAPPDATA` / target volume is a verified NVMe SSD): back physical-page
+/// sections with a temporary delete-on-close file instead of Windows pagefile
+/// commit charge. Eliminates ~4.7-6 GiB of commit charge on 16 GB RAM hosts so
+/// higher VRAM utilization stays well under 18 GB commit with 0 OOM.
+/// Never auto-enables on SATA SSDs or HDDs.
+fn file_physical_enabled() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| match std::env::var("VICTORY_FILE_PHYSICAL") {
+        Ok(v) if v.trim() == "1" => true,
+        Ok(v) if v.trim() == "0" => false,
+        Ok(v) if v.trim().eq_ignore_ascii_case("auto") => {
+            let mut perf = PERFORMANCE_INFORMATION {
+                cb: size_of::<PERFORMANCE_INFORMATION>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: sized structure.
+            let tight_ram = unsafe { K32GetPerformanceInfo(&mut perf, perf.cb) != 0 }
+                && (perf.PhysicalTotal as u64).saturating_mul(perf.PageSize as u64) <= 20 * (1u64 << 30);
+            let dir = file_physical_dir();
+            let nvme = tight_ram && is_nvme_volume(&dir);
+            tracing::info!(
+                mode = "auto",
+                tight_ram,
+                nvme,
+                dir = %dir.display(),
+                "VICTORY_FILE_PHYSICAL auto probe"
+            );
+            nvme
+        }
+        _ => false,
+    });
+    *ON
+}
+
+fn create_physical_section(size: usize) -> Option<(HANDLE, Option<(std::fs::File, PathBuf)>)> {
+    if file_physical_enabled() {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = file_physical_dir();
+        if std::fs::create_dir_all(&dir).is_ok() {
+            let path = dir.join(format!(
+                "victory-physical-{}-{}.bin",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            #[cfg(windows)]
+            let open = {
+                use std::os::windows::fs::OpenOptionsExt;
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .custom_flags(0x0400_0000 /* FILE_FLAG_DELETE_ON_CLOSE */)
+                    // Temporary: the system keeps the pages in memory and writes
+                    // them to the file only when it must. Without it the title's
+                    // memory went out to disk and came back in while the world
+                    // streamed (hard faults, frames of 200 ms and more).
+                    .attributes(0x0000_0100 /* FILE_ATTRIBUTE_TEMPORARY */)
+                    .share_mode(0x0000_0004 /* FILE_SHARE_DELETE */)
+                    .open(&path)
+            };
+            #[cfg(not(windows))]
+            let open = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path);
+            if let Ok(file) = open {
+                if file.set_len(size as u64).is_ok() {
+                    // SAFETY: `file` remains open in the returned tuple.
+                    let handle = unsafe {
+                        CreateFileMappingW(
+                            file.as_raw_handle() as HANDLE,
+                            std::ptr::null(),
+                            PAGE_READWRITE,
+                            (size as u64 >> 32) as u32,
+                            size as u32,
+                            std::ptr::null(),
+                        )
+                    };
+                    if !handle.is_null() {
+                        return Some((handle, Some((file, path))));
+                    }
+                }
+                drop(file);
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+        tracing::warn!(
+            mb = size >> 20,
+            "VICTORY_FILE_PHYSICAL=1 requested but file-backed section failed; falling back to pagefile"
+        );
+    }
+
+    // A pagefile-backed section of `size` bytes, its pages committed when
+    // first mapped or written (`commit`): the title asks for 6.1
+    // GiB at once, which a busy host often cannot commit (error 1450).
+    // SAFETY: plain section creation.
+    let handle = unsafe {
+        CreateFileMappingW(
+            INVALID_HANDLE_VALUE,
+            std::ptr::null(),
+            // Under Wine a committed section is a sparse file, free until
+            // touched, and committing a reserved one page by page costs a
+            // wineserver request each that scans every range committed so
+            // far: commit it whole there.
+            PAGE_READWRITE | if on_wine() { SEC_COMMIT } else { SEC_RESERVE },
+            (size as u64 >> 32) as u32,
+            size as u32,
+            std::ptr::null(),
+        )
+    };
+    (!handle.is_null()).then_some((handle, None))
+}
+
 /// Page numbers count 4 KiB frames, so a 64 KiB page's is a multiple of
 /// 16: the title keeps them as 21-bit `number >> 4` and rebuilds
 /// them with `<< 4` (128 GiB of pages at most).
@@ -729,6 +1016,32 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     // Dropped without the lock: the last page of a section unmaps its window.
     let gone: Vec<Slice> = numbers.iter().filter_map(|number| table.pages.remove(number)).collect();
     drop(table);
+    if !gone.is_empty() {
+        let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
+        for slice in &gone {
+            if slice.section.backing.is_none()
+                && !on_wine()
+                && let Some(&base) = slice.section.window.get()
+                && base != 0
+                && shown.at(slice).is_empty()
+                && (slice.section.committed[slice.index / 64].load(Ordering::Acquire)
+                    >> (slice.index % 64)
+                    & 1)
+                    != 0
+            {
+                // SAFETY: removed from `table.pages` and not present in `SHOWN`;
+                // resetting allows Windows to discard RAM pages without pagefile I/O.
+                unsafe {
+                    VirtualAlloc(
+                        (base + slice.index * PAGE) as *const c_void,
+                        PAGE,
+                        MEM_RESET,
+                        PAGE_READWRITE,
+                    );
+                }
+            }
+        }
+    }
     drop(gone);
     1
 }
@@ -760,7 +1073,7 @@ impl View {
             return None;
         }
         let view = View { at, len };
-        if !commit(at.Value as usize, len) {
+        if !commit(at.Value as usize, len, slice.section.backing.is_some()) {
             tracing::warn!(error = %std::io::Error::last_os_error(), n, "physical pages not committed for a write");
             return None;
         }
@@ -1093,7 +1406,7 @@ fn port_on() -> bool {
 }
 
 /// The title's reservations of 64 KiB pages for 32-bit graphics memory:
-/// base and bytes (one, of 185 MB, in Grand Theft Auto VI).
+/// base and bytes (one, of 185 MB, in the Starry Studio's sandbox).
 static LOW_RESERVATIONS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
 /// Pages given another place in their section so far by [`arrange`], and
@@ -1107,7 +1420,7 @@ static ARRANGED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// reservation), so that the reservation becomes one stretch of the section
 /// and the GPU side can open it as one heap.
 ///
-/// Grand Theft Auto VI takes all the pages of its 185 MB heap in one call
+/// The Starry Studio's title takes all the pages of its 185 MB heap in one call
 /// and maps its five pieces in another order than their addresses (run
 /// port1-1: "Scattered"). Only fresh slices are exchanged: never mapped,
 /// never written (no commit bit), so every page still reads as zeros and
@@ -1399,8 +1712,8 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
 /// Pages changed under the locks at once.
 const GROUP: usize = 64;
 
-/// Whether [`change`] passes over pages asked to show what they already show
-/// (`VICTORY_MAP_SAME=0`: remap them anyway).
+/// Whether [`change`] passes over pages asked to show what they show
+/// already (`VICTORY_MAP_SAME=0`: no).
 fn map_same_skip() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_MAP_SAME").is_none_or(|v| v != "0"))
@@ -1494,10 +1807,11 @@ impl Drop for Busy {
             static SAID: AtomicU64 = AtomicU64::new(0);
             if asked_threads().is_none() && SAID.fetch_add(1, Ordering::Relaxed) < 200 {
                 tracing::info!(
-                    "title pages are mapped by {} (VICTORY_MAP_THREADS): {:.0} ms of the last {:.0} ms went into mapping calls",
+                    "title pages are mapped by {} (VICTORY_MAP_THREADS): {:.0} ms of the last {:.0} ms went into mapping calls; pages asked to show what they showed already, passed over so far: {}",
                     if is { "several threads" } else { "the caller alone" },
                     all as f64 / 1e6,
-                    window.as_secs_f64() * 1e3
+                    window.as_secs_f64() * 1e3,
+                    MAP_SAME.load(Ordering::Relaxed)
                 );
             }
         }
@@ -1546,15 +1860,18 @@ impl Op {
 /// With [`PHYSICAL`] and the change of mapping (`title_memory_remapping`)
 /// held.
 fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
+    // A page asked to show what it shows already (same section, same page
+    // of it, a view of that page alone): nothing to unmap or map. Mapping
+    // it again would also make it read-write, losing the write guards on
+    // it, and every such pair of calls queues for the kernel's lock with
+    // the guards' protection changes (the title's main thread spent ~32% of
+    // its time in mapping calls in CPU profiling).
+    // `VICTORY_MAP_SAME=0`: mapped again, as before.
     if map_same_skip() {
         let before = ops.len();
         ops.retain(|op| {
             let Some(want) = &op.slice else { return true };
-            !matches!(
-                physical.views.get(&op.at),
-                Some((PAGE, have))
-                    if have.section.handle == want.section.handle && have.index == want.index
-            )
+            !matches!(physical.views.get(&op.at), Some((PAGE, have)) if Arc::ptr_eq(&have.section, &want.section) && have.index == want.index)
         });
         MAP_SAME.fetch_add((before - ops.len()) as u64, Ordering::Relaxed);
         if ops.is_empty() {
@@ -1809,9 +2126,9 @@ fn show(base: usize, len: usize, slice: &Slice, own: bool) -> bool {
 }
 
 /// Commits the section pages a view shows (once per page, whichever view).
-fn commit(base: usize, len: usize) -> bool {
-    if on_wine() {
-        return true; // sections are committed whole there
+fn commit(base: usize, len: usize, file_backed: bool) -> bool {
+    if file_backed || on_wine() {
+        return true; // file-backed or whole-committed section
     }
     // SAFETY: `[base, base + len)` is a view of a reserved section.
     if !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
@@ -1958,9 +2275,22 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     // SAFETY: our own process and a sized structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
     let (gpu_optimal, standard) = victory_gpu::console::current().title_memory();
+    let title_limit = (gpu_optimal + standard).saturating_sub(TRANSFERRED.load(Ordering::Relaxed));
+    // Report the title's own physical + heap allocations rather than the
+    // process's total WDDM commit (which includes host VRAM + shadow copies):
+    // otherwise on Series S with 11-13 GB host VRAM in use, the title would
+    // believe it is >200% over its 7.6 GB console budget and evict textures.
+    let tracked = TITLE_PHYSICAL_BYTES
+        .load(Ordering::Relaxed)
+        .saturating_add(TITLE_HEAP_BYTES.load(Ordering::Relaxed));
+    let title_used = if tracked > 0 {
+        tracked.min(counters.PagefileUsage.max(tracked)).min(title_limit)
+    } else {
+        counters.PagefileUsage.min(title_limit)
+    };
     let stats = WorkingSet {
-        title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
-        title_used: counters.PagefileUsage,
+        title_limit,
+        title_used,
         gpu_optimal_limit: gpu_optimal,
         ..Default::default()
     };
@@ -2408,9 +2738,21 @@ mod tests {
                 assert_eq!(first(k).read(), 5);
             }
         }
+        // The same mappings asked for again: nothing to change, the pages
+        // are passed over (when mapped side by side) and still alias.
         let same_before = MAP_SAME.load(Ordering::Relaxed);
         assert!(map_aliases(&[(to, from, half)]));
-        assert!(MAP_SAME.load(Ordering::Relaxed) >= same_before + (N / 2) as u64);
+        if side_by_side() > 1 {
+            assert!(MAP_SAME.load(Ordering::Relaxed) >= same_before + (N / 2) as u64);
+        }
+        for k in 0..N / 2 {
+            // SAFETY: mapped read-write.
+            unsafe {
+                assert_eq!(first(N + k).read(), first(k).read());
+                first(N + k).write(9);
+                assert_eq!(first(k).read(), 9);
+            }
+        }
         // An address twice: the last one counts; page 0 unmaps.
         let to = [at(0), at(1), at(0), at(2), at(3), at(0)];
         let what = [pages[5], pages[6], 0, 0, pages[7], pages[8]];
@@ -2717,5 +3059,195 @@ mod tests {
         assert!(page_window(&[a[0], b[0]], 0, PAGE).is_some());
         assert_eq!(XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+}
+
+/// The space below 4 GiB, which the title's 32-bit memory (`XMemVirtualAlloc`
+/// with the 32-bit address flag) has to fit in.
+const FOUR_GIB: usize = 1 << 32;
+
+/// Guards over the space below 4 GiB. Windows places allocations bottom up,
+/// so the host's own memory (the driver's, heaps, the shader and pipeline
+/// caches read at startup) filled it first: with a large pipeline cache only
+/// 22 MB was left, in pieces, when a title asked for a 185 MB
+/// 32-bit placeholder at startup, the request was refused
+/// (`ERROR_NOT_ENOUGH_MEMORY`) and the title stopped at an assertion. The
+/// debug layer's memory did the same. So the free space below 4 GiB is
+/// reserved at startup, past [`low_guards::SLACK`] left for the host, and a
+/// 32-bit request that finds no room releases guards and tries again.
+pub mod low_guards {
+    use std::sync::Mutex;
+
+    use windows_sys::Win32::System::Memory::{
+        MEM_FREE, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, VirtualAlloc,
+        VirtualFree, VirtualQuery,
+    };
+
+    use super::FOUR_GIB;
+
+    /// Free space left to the host below 4 GiB (the lowest free space).
+    pub(crate) const SLACK: usize = 256 << 20;
+    /// The allocation granularity of Windows.
+    const GRANULE: usize = 64 << 10;
+
+    /// The guards, `(base, bytes)`.
+    static GUARDS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+    fn guards() -> std::sync::MutexGuard<'static, Vec<(usize, usize)>> {
+        GUARDS.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The free runs in `[from, to)`, granule-aligned.
+    fn free_runs(from: usize, to: usize) -> Vec<(usize, usize)> {
+        let mut runs = Vec::new();
+        let mut at = from.max(GRANULE);
+        while at < to {
+            // SAFETY: plain data filled in by the query.
+            let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: a valid out pointer of the right size.
+            if unsafe { VirtualQuery(at as *const _, &mut m, size_of_val(&m)) } == 0 {
+                break;
+            }
+            let base = m.BaseAddress as usize;
+            let end = (base + m.RegionSize).min(to);
+            if m.State == MEM_FREE {
+                let (start, end) = (
+                    base.max(from).next_multiple_of(GRANULE),
+                    end & !(GRANULE - 1),
+                );
+                if end > start {
+                    runs.push((start, end - start));
+                }
+            }
+            at = base + m.RegionSize;
+        }
+        runs
+    }
+
+    /// Reserves `[base, base + bytes)` as a guard; false if something took it.
+    fn guard(base: usize, bytes: usize) -> bool {
+        // SAFETY: a reservation of free address space; nothing refers to it.
+        let at = unsafe { VirtualAlloc(base as *const _, bytes, MEM_RESERVE, PAGE_NOACCESS) };
+        at as usize == base
+    }
+
+    /// Reserves the free space below 4 GiB but the lowest [`SLACK`]. Call
+    /// once, before the host allocates much (the GPU device, the caches).
+    pub fn install() {
+        let mut guards = guards();
+        let mut slack = SLACK;
+        for (mut base, mut bytes) in free_runs(0, FOUR_GIB) {
+            let left = slack.min(bytes);
+            (base, bytes, slack) = (base + left, bytes - left, slack - left);
+            if bytes > 0 && guard(base, bytes) {
+                guards.push((base, bytes));
+            }
+        }
+        let total: usize = guards.iter().map(|g| g.1).sum();
+        tracing::info!(
+            guards = guards.len(),
+            mb = total >> 20,
+            "space below 4 GiB kept for the title"
+        );
+    }
+
+    /// Try the smallest fitting guards first, then try smaller guards in
+    /// descending size order. A replacement guard cannot be retried here.
+    pub(crate) fn retry(
+        bytes: usize,
+        mut allocate: impl FnMut() -> *mut std::ffi::c_void,
+    ) -> *mut std::ffi::c_void {
+        use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+
+        // Preserve the allocation error across address queries and reservations.
+        // SAFETY: reads this thread's last-error value.
+        let mut error = unsafe { GetLastError() };
+        let mut guards = guards();
+        let mut candidates = guards.clone();
+        candidates.sort_unstable_by_key(|&(_, size)| {
+            let fits = size >= bytes;
+            (!fits, if fits { size } else { usize::MAX - size })
+        });
+        for (base, size) in candidates {
+            // SAFETY: our own reservation, with no allocations inside it.
+            if unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) } == 0 {
+                continue;
+            }
+            guards.retain(|&(b, _)| b != base);
+            let at = allocate();
+            // SAFETY: reads this thread's last-error value.
+            error = unsafe { GetLastError() };
+            for (start, len) in free_runs(base, base + size) {
+                if guard(start, len) {
+                    guards.push((start, len));
+                }
+            }
+            if !at.is_null() {
+                return at;
+            }
+        }
+        // SAFETY: sets this thread's last-error value.
+        unsafe { SetLastError(error) };
+        std::ptr::null_mut()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        static TEST: Mutex<()> = Mutex::new(());
+
+        #[test]
+        fn a_refused_retry_leaves_the_guards_in_place() {
+            let _one = TEST.lock().unwrap();
+            // SAFETY: a fresh reservation, released at once.
+            let hole =
+                unsafe { VirtualAlloc(std::ptr::null(), 4 * GRANULE, MEM_RESERVE, PAGE_NOACCESS) };
+            assert!(!hole.is_null());
+            let first = hole as usize;
+            // SAFETY: ours.
+            assert_ne!(unsafe { VirtualFree(hole, 0, MEM_RELEASE) }, 0);
+            assert!(guard(first, 4 * GRANULE));
+            guards().push((first, 4 * GRANULE));
+            let mut attempts = 0;
+            let result = retry(4 * GRANULE, || {
+                attempts += 1;
+                std::ptr::null_mut()
+            });
+            assert!(result.is_null());
+            assert_eq!(attempts, 1);
+            assert!(guards().contains(&(first, 4 * GRANULE)));
+            guards().retain(|&(base, _)| base != first);
+            // SAFETY: the guard the retry put back, ours.
+            assert_ne!(unsafe { VirtualFree(hole, 0, MEM_RELEASE) }, 0);
+        }
+
+        /// A released guard is guarded again around what took part of it.
+        #[test]
+        fn a_released_guard_is_guarded_again_around_what_took_it() {
+            let _one = TEST.lock().unwrap();
+            // A known hole of four granules: reserved, then freed.
+            // SAFETY: a fresh reservation, released at once.
+            let hole =
+                unsafe { VirtualAlloc(std::ptr::null(), 4 * GRANULE, MEM_RESERVE, PAGE_NOACCESS) }
+                    as usize;
+            assert_ne!(hole, 0);
+            // SAFETY: ours.
+            unsafe { VirtualFree(hole as *mut _, 0, MEM_RELEASE) };
+            assert!(guard(hole, 4 * GRANULE));
+            guards().push((hole, 4 * GRANULE));
+            let taken = retry(GRANULE, || {
+                // SAFETY: a reservation of the first granule at a known address.
+                unsafe { VirtualAlloc(hole as *const _, GRANULE, MEM_RESERVE, PAGE_NOACCESS) }
+            }) as usize;
+            assert_eq!(taken, hole);
+            assert!(guards().contains(&(hole + GRANULE, 3 * GRANULE)));
+            guards().retain(|&(b, _)| b != hole + GRANULE);
+            // SAFETY: ours.
+            unsafe {
+                VirtualFree(taken as *mut _, 0, MEM_RELEASE);
+                VirtualFree((hole + GRANULE) as *mut _, 0, MEM_RELEASE);
+            }
+        }
     }
 }

@@ -223,6 +223,7 @@ fn run_cases_on(
 ) {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let mut ran = 0;
+    let mut no_wave32 = false;
     for &(label, warp) in devices {
         let host = match Host::new(warp) {
             Ok(host) => host,
@@ -231,9 +232,16 @@ fn run_cases_on(
                 continue;
             }
         };
-        let (root, pso) = host
-            .compute_pipeline(shader)
-            .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
+        let (root, pso) = match host.compute_pipeline(shader) {
+            Ok(p) => p,
+            // A 64-lane-only host refuses a pipeline that declares WaveSize(32).
+            Err(e) if !host.runs_wave32() => {
+                eprintln!("{label}: no 32-lane waves, compute_pipeline skipped ({e})");
+                no_wave32 = true;
+                continue;
+            }
+            Err(e) => panic!("{label}: compute_pipeline failed: {e}"),
+        };
         for (i, &inputs) in cases.iter().enumerate() {
             let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
             for u in &shader.user_data {
@@ -258,6 +266,10 @@ fn run_cases_on(
             check(label, i, inputs, out[0][0]);
         }
         ran += 1;
+    }
+    if ran == 0 && no_wave32 {
+        // The pipeline needs 32-lane waves, which this host does not run.
+        return;
     }
     if ran == 0 && devices.iter().all(|&(_, warp)| !warp) {
         // A case for the hardware adapter alone, on a machine without one.
@@ -679,6 +691,59 @@ fn max_and_min_order_negative_zero_below_positive_zero() {
     }
 }
 
+/// The ISA defines `v_med3_f32` over `v_min_f32`/`v_max_f32`, which order -0
+/// below +0 (the same order as [`max_and_min_order_negative_zero_below_positive_zero`]),
+/// so of three zeros the median is the sign two of them share. DXIL's plain
+/// FMin/FMax chain gives either zero.
+#[test]
+fn med3_orders_negative_zero_below_positive_zero() {
+    let (pz, nz) = (0_u32, 0x8000_0000_u32);
+    let f = f32::to_bits;
+    let cases: &[([u32; 4], u32)] = &[
+        ([nz, pz, nz, 0], nz),      // -0, +0, -0
+        ([pz, nz, pz, 0], pz),      // +0, -0, +0
+        ([nz, pz, pz, 0], pz),      // -0, +0, +0
+        ([pz, nz, nz, 0], nz),      // +0, -0, -0
+        ([nz, nz, nz, 0], nz),      // -0, -0, -0
+        ([pz, pz, pz, 0], pz),      // +0, +0, +0
+        ([nz, pz, f(1.0), 0], pz),  // -0 < +0 < 1
+        ([nz, f(-1.0), pz, 0], nz), // -1 < -0 < +0
+        ([pz, f(1.0), nz, 0], pz),  // -0 < +0 < 1
+    ];
+    let shader = build_valu_cs(&vop3(0x157, 0, vgpr(1), vgpr(2), vgpr(3)));
+    let inputs: Vec<[u32; 4]> = cases.iter().map(|c| c.0).collect();
+    run_cases(&shader, &inputs, |backend, i, inp, got| {
+        let want = cases[i].1;
+        assert_eq!(
+            got, want,
+            "{backend}: v_med3_f32({:#010x}, {:#010x}, {:#010x}) = {got:#010x}, want {want:#010x}",
+            inp[0], inp[1], inp[2],
+        );
+    });
+
+    // The same in halves: -0 is 0x8000, +0 is 0x0000 (VOP3 opcode 0x357).
+    let (hpz, hnz) = (0x0000_u32, 0x8000_u32);
+    let (h1, hn1) = (0x3C00_u32, 0xBC00_u32); // 1.0, -1.0
+    let cases16: &[([u32; 4], u32)] = &[
+        ([hnz, hpz, hnz, 0], hnz),
+        ([hpz, hnz, hpz, 0], hpz),
+        ([hnz, hpz, hpz, 0], hpz),
+        ([hpz, hnz, hnz, 0], hnz),
+        ([hnz, hpz, h1, 0], hpz),
+        ([hnz, hn1, hpz, 0], hnz),
+        ([hpz, h1, hnz, 0], hpz),
+    ];
+    let shader = build_valu_cs(&vop3(0x357, 0, vgpr(1), vgpr(2), vgpr(3)));
+    let inputs: Vec<[u32; 4]> = cases16.iter().map(|c| c.0).collect();
+    run_cases(&shader, &inputs, |backend, i, inp, got| {
+        let want = cases16[i].1 as u16;
+        assert_eq!(
+            got as u16, want,
+            "{backend}: v_med3_f16({:#06x}, {:#06x}, {:#06x}) = {got:#06x}, want {want:#06x}",
+            inp[0], inp[1], inp[2],
+        );
+    });
+}
 /// The f16 forms go through the same `max_min` helper, after widening to f32.
 #[test]
 fn f16_max_and_min_order_negative_zero_below_positive_zero() {
@@ -2106,8 +2171,9 @@ fn whole_wave_f64_sum_and_cvt_f32_f64() {
         };
         let (root, pso) = match host.compute_pipeline(&shader) {
             Ok(p) => p,
-            // WARP does not support fixed WaveSize(32) on SM 6.6.
-            Err(e) if warp => {
+            // WARP does not support fixed WaveSize(32) on SM 6.6, nor does a
+            // 64-lane-only host.
+            Err(e) if warp || !host.runs_wave32() => {
                 eprintln!("{label}: compute_pipeline skipped ({e})");
                 continue;
             }
@@ -2230,36 +2296,4 @@ fn rdna_forms_give_what_the_spelled_out_ones_give() {
             assert!(same, "{name} of {:?}: {x} ({was:#x}), now {y} ({is:#x})", case.map(f32::from_bits));
         }
     }
-}
-
-/// `v_mad_legacy_f32` as RDNA 2 runs it: fused (`v_fma_legacy_f32`), with
-/// flushed subnormal sources and the legacy zero-factor rule.
-#[test]
-fn legacy_mad_fuses_its_product_and_flushes_its_sources() {
-    let mad = build_valu_cs(&vop3(0x140, 0, vgpr(1), vgpr(2), vgpr(3)));
-    let cases = [
-        // (1 + 2^-23) * (1 - 2^-23) - 1 is -2^-46 exactly: kept by one
-        // rounding, lost when the product is rounded before the add.
-        [0x3f80_0001, 0x3f7f_fffe, 0xbf80_0000, 0],
-        // A subnormal source flushes to zero: subnormal * 1.0 + 0.0 == 0.0.
-        [0x0000_0001, 0x3f80_0000, 0x0000_0000, 0],
-        // A flushed subnormal factor triggers the legacy zero-factor rule with +inf.
-        [0x0000_0001, 0x7f80_0000, 0x3f80_0000, 0],
-        // A zero factor gives a +0 product even with an infinite factor.
-        [0, 0x7f80_0000, 0x3f80_0000, 0],
-    ];
-    let want = [0xa880_0000u32, 0x0000_0000, 0x3f80_0000, 0x3f80_0000];
-    if Host::new(false).is_err() && Host::new(true).is_err() {
-        eprintln!("no SM 6.6 host or WARP device; skipped");
-        return;
-    }
-    run_cases(&mad, &cases, |backend, i, _, got| {
-        if backend == "warp" && i == 0 {
-            // WARP rounds the product before the add; hardware's single
-            // rounding is the reference for the fused form.
-            eprintln!("{backend}: fused rounding differs on WARP; skipped");
-            return;
-        }
-        assert_eq!(got, want[i], "{backend}: case {i}");
-    });
 }

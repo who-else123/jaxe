@@ -176,6 +176,13 @@ fn lane_core() -> bool {
 /// Threads that asked: a handle of each, and whether it is the submitting one.
 static ASKED: std::sync::Mutex<Vec<(usize, bool)>> = std::sync::Mutex::new(Vec::new());
 
+/// The system's processor sets of group 0, cached once (CPU topology does not
+/// change while the process runs).
+fn cached_cpu_sets() -> &'static [(u32, u8, u8)] {
+    static SETS: std::sync::OnceLock<Vec<(u32, u8, u8)>> = std::sync::OnceLock::new();
+    SETS.get_or_init(cpu_sets)
+}
+
 /// What the threads of the process, and those that asked, are told now
 /// ([`lane_core`], which may have changed).
 pub(crate) fn settle() {
@@ -183,9 +190,9 @@ pub(crate) fn settle() {
     if stage() == 0 {
         return;
     }
-    let sets = cpu_sets();
-    let fast = fast_of(&sets);
-    let one = one_core(&sets).filter(|_| lane_core());
+    let sets = cached_cpu_sets();
+    let fast = fast_of(sets);
+    let one = one_core(sets).filter(|_| lane_core());
     let others: &[u32] = one.as_ref().map_or(&[], |o| &o.1);
     let null = std::ptr::null::<u32>();
     // SAFETY: our own process and the system's own set ids (none: all).
@@ -194,6 +201,7 @@ pub(crate) fn settle() {
         SetProcessDefaultCpuSets(GetCurrentProcess(), at, others.len() as u32);
     }
     let helpers: Vec<u32> = match &one {
+        Some((_own, others)) if fast.is_empty() => others.clone(),
         Some((own, _)) => fast.iter().copied().filter(|id| !own.contains(id)).collect(),
         None => fast.clone(),
     };
@@ -209,7 +217,7 @@ pub(crate) fn settle() {
     tracing::info!(
         fast = fast.len(),
         of = sets.len(),
-        by_cache = fast_by_class(&sets).is_empty() && !fast.is_empty(),
+        by_cache = fast_by_class(sets).is_empty() && !fast.is_empty(),
         threads = ASKED.lock().unwrap_or_else(|e| e.into_inner()).len(),
         "our threads' processors (VICTORY_CACHE_CORES)"
     );
@@ -223,31 +231,6 @@ pub(crate) fn settle() {
 fn stage() -> u32 {
     static STAGE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *STAGE.get_or_init(|| std::env::var("VICTORY_FAST_CORES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2))
-}
-
-/// Raises the calling critical single thread above normal priority so
-/// background worker pools don't preempt it (`VICTORY_THREAD_PRIORITY=0`: off).
-pub(crate) fn raise_critical_thread(what: &str) {
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
-    if std::env::var_os("VICTORY_THREAD_PRIORITY").is_some_and(|v| v == "0") {
-        return;
-    }
-    // SAFETY: raising the current thread's own scheduling priority.
-    let set = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) } != 0;
-    tracing::info!(what, set, "critical thread priority raised above normal (VICTORY_THREAD_PRIORITY=0: not)");
-}
-
-/// Lowers a background cleanup thread below normal priority so its COM drops
-/// never preempt the submission, relay or list-recording threads
-/// (`VICTORY_THREAD_PRIORITY=0`: off).
-pub(crate) fn lower_background_thread(what: &str) {
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
-    if std::env::var_os("VICTORY_THREAD_PRIORITY").is_some_and(|v| v == "0") {
-        return;
-    }
-    // SAFETY: lowering the current thread's own scheduling priority.
-    let set = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) } != 0;
-    tracing::info!(what, set, "background thread priority lowered below normal (VICTORY_THREAD_PRIORITY=0: not)");
 }
 
 /// Asks the system to run the calling thread, which a frame waits for, on
@@ -273,20 +256,23 @@ pub(crate) fn keep_many_on_fast_cores(what: &str) {
 
 fn ask(what: &str, from: u32) {
     use windows_sys::Win32::System::Threading::{
-        GetCurrentThreadId, OpenThread, THREAD_SET_LIMITED_INFORMATION,
+        GetCurrentThreadId, OpenThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+        THREAD_SET_LIMITED_INFORMATION,
     };
     if stage() < from {
         return;
     }
     static FAST: std::sync::OnceLock<(Vec<u32>, usize)> = std::sync::OnceLock::new();
     let (fast, of) = FAST.get_or_init(|| {
-        let sets = cpu_sets();
+        let sets = cached_cpu_sets();
         // (whether there can be fast sets at all: `VICTORY_CACHE_CORES` may
         // change while the title runs, and `settle` follows it)
-        (fast_sets(&sets, false), sets.len())
+        (fast_sets(sets, false), sets.len())
     });
-    // All alike (or nothing known): nothing to ask for.
-    if fast.is_empty() {
+    let lane_own = lane_core() && what == "victory-submit";
+    // All alike (or nothing known): nothing to ask for unless `VICTORY_LANE_CORE=1`
+    // reserves one dedicated physical core for `victory-submit`.
+    if fast.is_empty() && !lane_own {
         return;
     }
     // SAFETY: our own thread; the handle stays open.
@@ -295,9 +281,51 @@ fn ask(what: &str, from: u32) {
         tracing::warn!(what, error = %std::io::Error::last_os_error(), "the thread could not be kept on the fast cores");
         return;
     }
+    if lane_own {
+        // SAFETY: `thread` is our own handle with THREAD_SET_LIMITED_INFORMATION.
+        unsafe { SetThreadPriority(thread, THREAD_PRIORITY_ABOVE_NORMAL) };
+    }
     ASKED.lock().unwrap_or_else(|e| e.into_inner()).push((thread as usize, what == "victory-submit"));
     settle();
-    tracing::info!(what, fast = fast.len(), of, "the thread is kept on the fast cores (VICTORY_FAST_CORES=0: not)");
+    tracing::info!(what, fast = fast.len(), of, lane_own, "the thread is kept on the fast cores (VICTORY_FAST_CORES=0: not)");
+}
+
+/// Whether the threads the submitting thread waits for run at its priority
+/// (`VICTORY_HELPER_PRIORITY`, on unless `0`): above normal, ahead of the
+/// title's threads and list translators. On 6-core CPUs (like Ryzen 5 5600),
+/// prevents helpers (`shadow::wide`, `land`, `victory-heap-sync`,
+/// `victory-aside`) from being preempted while `victory-submit` waits for them.
+fn helpers_raised() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HELPER_PRIORITY").is_none_or(|v| v != "0"))
+}
+
+/// A helper thread's priority ([`helpers_raised`]). [`Self::keep`] is called
+/// before work and only calls into Windows when the switch changes.
+pub(crate) struct Priority {
+    applied: Option<bool>,
+}
+
+impl Priority {
+    pub(crate) fn new() -> Self {
+        let mut priority = Self { applied: None };
+        priority.keep();
+        priority
+    }
+
+    pub(crate) fn keep(&mut self) {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL,
+        };
+        let on = helpers_raised();
+        if self.applied == Some(on) {
+            return;
+        }
+        let priority = if on { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL };
+        // SAFETY: our own thread.
+        unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+        self.applied = Some(on);
+    }
 }
 
 #[cfg(test)]

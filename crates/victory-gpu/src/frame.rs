@@ -153,55 +153,21 @@ fn next_tick(kind: u32) -> (u64, Duration) {
     )
 }
 
-/// Parses `VICTORY_FPS_CAP` into a target frame interval (`None` = disabled).
-fn parse_fps_cap(raw: Option<&str>) -> Option<std::time::Duration> {
-    let fps: f64 = raw?.trim().parse().ok()?;
-    if !(fps > 0.0 && fps <= 1000.0) {
-        return None;
+/// Precision wait: sleeps coarse OS ticks until ~1.5 ms before the deadline,
+/// then spins the short tail so Windows timer granularity never adds +1..15 ms
+/// pacing jitter.
+#[inline]
+fn sleep_precise(dur: Duration) {
+    const SPIN_TAIL: Duration = Duration::from_micros(1_500);
+    let target = Instant::now() + dur;
+    if let Some(coarse) = dur.checked_sub(SPIN_TAIL)
+        && !coarse.is_zero()
+    {
+        std::thread::sleep(coarse);
     }
-    Some(std::time::Duration::from_secs_f64(1.0 / fps))
-}
-
-fn fps_cap_interval() -> Option<std::time::Duration> {
-    static CAP: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
-    *CAP.get_or_init(|| {
-        let interval = parse_fps_cap(std::env::var("VICTORY_FPS_CAP").ok().as_deref());
-        if let Some(interval) = interval {
-            let ms = interval.as_secs_f64() * 1000.0;
-            let fps = 1.0 / interval.as_secs_f64();
-            tracing::info!(
-                fps = format_args!("{fps:.2}"),
-                interval_ms = format_args!("{ms:.3}"),
-                "frame rate capped (VICTORY_FPS_CAP)"
-            );
-        }
-        interval
-    })
-}
-
-/// Paces the title's frame starts (its origin waits) to `VICTORY_FPS_CAP`
-/// without carrying catch-up debt across slow frames, so dips never trigger
-/// >target fps bursts afterward. On the title's thread: the host's submit
-/// thread (where this was, in `Host::present`) never sleeps for it.
-fn pace_fps_cap() {
-    let Some(interval) = fps_cap_interval() else {
-        return;
-    };
-    static LAST_PRESENT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
-    let mut last = LAST_PRESENT.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(prev) = *last {
-        let deadline = prev + interval;
-        while let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) {
-            if rem > std::time::Duration::from_millis(2) {
-                std::thread::sleep(rem - std::time::Duration::from_millis(2));
-            } else if rem > std::time::Duration::from_micros(250) {
-                std::thread::yield_now();
-            } else {
-                std::hint::spin_loop();
-            }
-        }
+    while Instant::now() < target {
+        std::hint::spin_loop();
     }
-    *last = Some(std::time::Instant::now());
 }
 
 /// Device method: blocks until the next tick (or the time-out); an origin
@@ -235,11 +201,13 @@ pub(crate) extern "system" fn wait(
     }
     let _called = crate::timeline::span("the title's frame wait");
     let hr = if wait > limit {
-        std::thread::sleep(limit);
+        if !limit.is_zero() {
+            sleep_precise(limit);
+        }
         TIMEOUT
     } else {
         if !wait.is_zero() {
-            std::thread::sleep(wait);
+            sleep_precise(wait);
         }
         last(kind).fetch_max(tick, Ordering::Relaxed);
         S_OK
@@ -249,9 +217,6 @@ pub(crate) extern "system" fn wait(
         use crate::copystat::{C, add};
         add(C::PaceWaits, 1);
         add(C::PaceUs, wait.min(limit).as_micros() as u64);
-    }
-    if origin && hr == S_OK {
-        pace_fps_cap();
     }
     // A frame begun on a time-out takes no tick: its flip still does.
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
@@ -369,25 +334,6 @@ pub(crate) extern "system" fn statistics(
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn parse_fps_cap_valid_and_disabled() {
-        assert_eq!(super::parse_fps_cap(None), None);
-        assert_eq!(super::parse_fps_cap(Some("")), None);
-        assert_eq!(super::parse_fps_cap(Some("  ")), None);
-        assert_eq!(super::parse_fps_cap(Some("0")), None);
-        assert_eq!(super::parse_fps_cap(Some("-30")), None);
-        assert_eq!(super::parse_fps_cap(Some("NaN")), None);
-        assert_eq!(super::parse_fps_cap(Some("inf")), None);
-        assert_eq!(super::parse_fps_cap(Some("1000.1")), None);
-        assert_eq!(super::parse_fps_cap(Some("abc")), None);
-
-        let d30 = super::parse_fps_cap(Some("30")).expect("30 fps should parse");
-        assert!((d30.as_secs_f64() - (1.0 / 30.0)).abs() < 1e-6);
-
-        let d60 = super::parse_fps_cap(Some(" 60 ")).expect("60 fps should parse");
-        assert!((d60.as_secs_f64() - (1.0 / 60.0)).abs() < 1e-6);
-    }
-
     use super::*;
 
     #[test]

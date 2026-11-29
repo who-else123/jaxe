@@ -204,7 +204,11 @@ impl Host {
             let device = device.ok_or("no device")?;
             let sm = shader_model(&device).map_err(err)?;
             if sm.0 < D3D_SHADER_MODEL_6_6.0 {
-                return Err(format!("the device supports SM {:#x} only", sm.0));
+                return Err(format!(
+                    "the device supports SM {:#x} only (on Windows 10, \
+                     `cargo xtask agility` puts a newer D3D12 runtime beside victory.exe)",
+                    sm.0
+                ));
             }
             Ok(Host { device })
         }
@@ -233,6 +237,22 @@ impl Host {
             && waves.WaveLaneCountMax == 64
             && adapter_desc(&self.device).is_ok_and(|desc| desc.VendorId == 0x1002);
         Some((waves.WaveLaneCountMax, rdna))
+    }
+
+    /// Whether the adapter runs 32-lane waves. A pipeline that declares
+    /// `WaveSize(32)` cannot be made on a host that runs 64-lane waves only
+    /// (GCN cards such as Polaris).
+    pub fn runs_wave32(&self) -> bool {
+        let mut waves = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+        // SAFETY: a feature structure of the requested type and size.
+        unsafe {
+            self.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS1,
+                (&raw mut waves).cast(),
+                size_of_val(&waves) as u32,
+            )
+        }
+        .is_ok_and(|()| (waves.WaveLaneCountMin..=waves.WaveLaneCountMax).contains(&32))
     }
 
     /// The root signature translated shaders expect: user data per stage

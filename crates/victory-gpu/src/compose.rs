@@ -1,9 +1,8 @@
 //! Two presented planes as one image: the console's display puts the second
 //! (the interface) over the first (the scene), each scaled to the screen.
-//! Grand Theft Auto VI presents so on Series S.
+//! The Starry Studio's open-world car-borrowing title presents so on Series S.
 //!
-//! From the codec-d/cool_fox fork (641835a4, 581b0cb9). Only with
-//! `VICTORY_PLANES=1` ([`on`]); else the first plane is shown alone, as before.
+//! Only with `VICTORY_PLANES=1` ([`on`]); else the first plane is shown alone, as before.
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -88,6 +87,26 @@ impl Composer {
                 std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize())
             };
             let device = &host.device;
+            // The static sampler of `RS` as the compiler fills it in, given its
+            // place in the driver's table like the title's (`sampler_order`).
+            crate::pipeline::sampler_order::before(
+                device,
+                &[D3D12_STATIC_SAMPLER_DESC {
+                    Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+                    AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                    AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                    AddressW: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+                    MipLODBias: 0.0,
+                    MaxAnisotropy: 16,
+                    ComparisonFunc: D3D12_COMPARISON_FUNC_LESS_EQUAL,
+                    BorderColor: D3D12_STATIC_BORDER_COLOR_OPAQUE_WHITE,
+                    MinLOD: 0.0,
+                    MaxLOD: f32::MAX,
+                    ShaderRegister: 0,
+                    RegisterSpace: 0,
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                }],
+            );
             let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes(&vs))?;
             let code = |b: &ID3DBlob| D3D12_SHADER_BYTECODE {
                 pShaderBytecode: b.GetBufferPointer(),
@@ -175,8 +194,8 @@ impl Composer {
                 host.device
                     .CreateShaderResourceView(Some(plane.0), Some(&desc), at);
             }
-            let rtv = host.rtv(Some(back), None);
-            list.OMSetRenderTargets(1, Some(&rtv), false, None);
+            let rtv = host.rtv(Some(back), None).unwrap();
+            list.OMSetRenderTargets(1, Some(&rtv.handle), false, None);
             list.SetDescriptorHeaps(&[Some(views.clone())]);
             list.SetGraphicsRootSignature(&self.root);
             list.SetPipelineState(&self.pso);
@@ -277,8 +296,9 @@ mod tests {
         let read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
         let cmds = &list.list;
         unsafe {
-            cmds.ClearRenderTargetView(host.rtv(Some(&base), None), &[0.5, 0.0, 0.0, 1.0], None);
-            let overlay_rtv = host.rtv(Some(&overlay), None);
+            let base_rtv = host.rtv(Some(&base), None).unwrap();
+            cmds.ClearRenderTargetView(base_rtv.handle, &[0.5, 0.0, 0.0, 1.0], None);
+            let overlay_rtv = host.rtv(Some(&overlay), None).unwrap();
             let colors = [
                 [0.0, 0.0, 0.0, 0.0],
                 [0.0, 0.5, 0.0, 0.5],
@@ -291,7 +311,7 @@ mod tests {
                     top: 0,
                     bottom: 1,
                 };
-                cmds.ClearRenderTargetView(overlay_rtv, color, Some(&[rect]));
+                cmds.ClearRenderTargetView(overlay_rtv.handle, color, Some(&[rect]));
             }
             cmds.ResourceBarrier(&[
                 crate::host::transition(&base, target, read),

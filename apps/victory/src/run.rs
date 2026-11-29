@@ -4,6 +4,10 @@ use anyhow::{Context, Result};
 
 use crate::{Console, Unimplemented};
 
+#[cfg(windows)]
+#[path = "fsr_4k.rs"]
+mod fsr_4k;
+
 #[cfg(any(windows, test))]
 const SKIP_CPU_CHECK_ENV: &str = "VICTORY_SKIP_CPU_CHECK";
 
@@ -36,6 +40,102 @@ fn check_cpu_features() -> Result<()> {
 }
 
 #[cfg(windows)]
+mod skip_intro {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use victory_loader::{ImportResolver, Provenance, Resolution};
+    use victory_pe::ImportSymbol;
+
+    const BINK_DLL: &str = "Bink2Scarlett.dll";
+    // Standard Bink 2 header layout (verified against Bink2Scarlett.dll):
+    // +0x00 Width (u32), +0x04 Height (u32), +0x08 Frames (u32), +0x0C FrameNum (u32).
+    const OFF_FRAMES: usize = 0x08;
+    const OFF_FRAME_NUM: usize = 0x0C;
+
+    static REAL_WAIT: AtomicUsize = AtomicUsize::new(0);
+    static REAL_NEXT_FRAME: AtomicUsize = AtomicUsize::new(0);
+
+    pub(super) fn enabled() -> bool {
+        std::env::var_os("VICTORY_SKIP_INTRO").is_some_and(|v| v == "1")
+    }
+
+    unsafe extern "system" fn bink_wait_hook(bink: *mut u8) -> i32 {
+        if !victory_hle::world_entered() {
+            return 0;
+        }
+        let f = REAL_WAIT.load(Ordering::Acquire);
+        if f == 0 {
+            return 0;
+        }
+        // SAFETY: resolved export pointer for `Bink2Scarlett.dll!BinkWait`.
+        let real: unsafe extern "system" fn(*mut u8) -> i32 = unsafe { std::mem::transmute(f) };
+        unsafe { real(bink) }
+    }
+
+    unsafe extern "system" fn bink_next_frame_hook(bink: *mut u8) {
+        let f = REAL_NEXT_FRAME.load(Ordering::Acquire);
+        if f != 0 {
+            // SAFETY: resolved export pointer for `Bink2Scarlett.dll!BinkNextFrame`.
+            let real: unsafe extern "system" fn(*mut u8) = unsafe { std::mem::transmute(f) };
+            unsafe { real(bink) };
+        }
+        if victory_hle::world_entered() || bink.is_null() {
+            return;
+        }
+        // SAFETY: live Bink handle whose `Frames` (+0x08) and `FrameNum` (+0x0C) are u32 fields.
+        unsafe {
+            let frames = bink.add(OFF_FRAMES).cast::<u32>().read();
+            let frame_num_ptr = bink.add(OFF_FRAME_NUM).cast::<u32>();
+            let frame_num = frame_num_ptr.read();
+            if (2..=100_000).contains(&frames) && frame_num < frames {
+                frame_num_ptr.write(frames);
+                tracing::info!(
+                    frames,
+                    from = frame_num,
+                    "skip-intro: fast-forwarded startup Bink video (VICTORY_SKIP_INTRO=1)"
+                );
+            }
+        }
+    }
+
+    pub(super) struct SkipIntroResolver<'a> {
+        pub(super) inner: &'a dyn ImportResolver,
+        pub(super) active: bool,
+    }
+
+    impl ImportResolver for SkipIntroResolver<'_> {
+        fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
+            let resolved = self.inner.resolve(dll, symbol);
+            if !self.active || !dll.eq_ignore_ascii_case(BINK_DLL) {
+                return resolved;
+            }
+            let Resolution::Found { address, .. } = resolved else {
+                return resolved;
+            };
+            let ImportSymbol::Name { name, .. } = symbol else {
+                return resolved;
+            };
+            match name.as_str() {
+                "BinkWait" => {
+                    REAL_WAIT.store(address, Ordering::Release);
+                    Resolution::Found {
+                        address: bink_wait_hook as *const () as usize,
+                        provenance: Provenance::Hle,
+                    }
+                }
+                "BinkNextFrame" => {
+                    REAL_NEXT_FRAME.store(address, Ordering::Release);
+                    Resolution::Found {
+                        address: bink_next_frame_hook as *const () as usize,
+                        provenance: Provenance::Hle,
+                    }
+                }
+                _ => resolved,
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
 pub fn run(
     exe: &Path,
     unimplemented: Unimplemented,
@@ -51,13 +151,20 @@ pub fn run(
         check_cpu_features()?;
     }
     // A title that relaunched itself: the old process must be gone first.
+    if execute {
+        // Before anything else maps memory: room below 4 GiB for the title's 32-bit heap.
+        victory_hle::modules::xmem::hold_low_address_space();
+    }
     victory_hle::modules::lifecycle::wait_for_previous();
+    if execute {
+        // Before the host's own memory (the image read below, the GPU
+        // device, the caches) takes the space the title's 32-bit memory needs.
+        victory_hle::modules::xmem::low_guards::install();
+    }
     let cfg = victory_core::Config::load()?;
-    // Before the import registry is first used: it holds the module only
-    // when the host's FidelityFX serves.
-    victory_hle::modules::fidelityfx::use_host_dir(cfg.fidelityfx_dir.as_deref());
+    let fsr = fsr_4k::FsrPreset::requested()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
-    let prepared = victory_loader::prepare(&original)?;
+    let mut prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
     match victory_game::identify(&hash) {
         Some(build) => println!("build          {} ({hash})", build.label),
@@ -66,7 +173,32 @@ pub fn run(
 
     let images = cfg.cache_subdir("images")?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
-    let image = victory_loader::load(&prepared, &images)?;
+    let image = if let Some(preset) = fsr {
+        anyhow::ensure!(matches!(console, Console::SeriesX), "FSR 4K requires Series X mode");
+        fsr_4k::prepare_fsr_4k(&mut prepared, preset)?;
+        let dir = cfg.fidelityfx_dir.as_deref().context(
+            "FSR 4K requires amd_fidelityfx_upscaler_dx12.dll. Set VICTORY_FIDELITYFX_DIR or [paths].fidelityfx_dir to its folder.",
+        )?;
+        // Select the provider before the first lookup builds the import registry.
+        victory_hle::modules::fidelityfx::use_host_dir(dir)
+            .map_err(anyhow::Error::msg)
+            .with_context(|| format!("loading the PC FSR upscaler from {}", dir.display()))?;
+        // SAFETY: Windows supports setting the environment across threads.
+        // No title code has run or queried DXGI yet.
+        unsafe { std::env::set_var("VICTORY_DISPLAY_MODE", "3840x2160") };
+        let cache = cfg.cache_subdir(&format!("images/fsr-{}-4k-sdr", preset.name()))?;
+        victory_loader::load(&prepared, &cache)?
+    } else {
+        if std::env::var_os("VICTORY_FSR_PC").is_some_and(|v| v == "1") {
+            let dir = cfg.fidelityfx_dir.as_deref().context(
+                "VICTORY_FSR_PC=1 requires amd_fidelityfx_upscaler_dx12.dll. Set VICTORY_FIDELITYFX_DIR or [paths].fidelityfx_dir to its folder.",
+            )?;
+            victory_hle::modules::fidelityfx::use_host_dir(dir)
+                .map_err(anyhow::Error::msg)
+                .with_context(|| format!("loading the PC FSR upscaler from {}", dir.display()))?;
+        }
+        victory_loader::load(&prepared, &images)?
+    };
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
     // whole run (two blocks of 114.7 MB each for the title, in
@@ -132,7 +264,7 @@ pub fn run(
         );
         println!("missing dlls   {message}");
         // None of their imports can be bound, so the title stops at its first
-        // call into one (Grand Theft Auto VI 1.0.2.1 at +0x2237178 during
+        // call into one (the Starry Studio's great auto-borrower 1.0.2.1 at +0x2237178 during
         // System Init, #930) with nothing saying why. Stubs only if asked for.
         if execute && matches!(unimplemented, Unimplemented::Trap) {
             anyhow::bail!(
@@ -148,6 +280,14 @@ pub fn run(
     let with_dlls = WithTitleDlls {
         inner: &resolver,
         dlls: &dlls,
+    };
+    let skip_intro = skip_intro::enabled();
+    if skip_intro {
+        tracing::info!("skip-intro: enabled for startup Bink videos (VICTORY_SKIP_INTRO=1)");
+    }
+    let exe_resolver = skip_intro::SkipIntroResolver {
+        inner: &with_dlls,
+        active: skip_intro,
     };
     let show = |name: &str, report: BindReport| {
         println!(
@@ -165,7 +305,7 @@ pub fn run(
         show(name, dll.bind_imports(&with_dlls, policy)?);
     }
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
-    show(&exe_name, image.bind_imports(&with_dlls, policy)?);
+    show(&exe_name, image.bind_imports(&exe_resolver, policy)?);
     if execute {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.
@@ -210,7 +350,7 @@ pub fn run(
     // The output size and render scale (VICTORY_OUTPUT, VICTORY_RENDER_SCALE,
     // VICTORY_UPSCALER; each off without it).
     #[cfg(windows)]
-    if execute {
+    if execute && fsr.is_none() {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
@@ -345,7 +485,7 @@ fn timers(base: usize, size: usize) {
 
 /// Debugging aid: `VICTORY_POKE=<rva>:<byte>,...` (hex) writes the byte at
 /// each title+rva twice a second. A title that ends itself when its main
-/// loop has not ticked for a while (Grand Theft Auto VI: 30 s) runs on
+/// loop has not ticked for a while (the Starry Studio's flagship sandbox: 30 s) runs on
 /// through slower frames with its tick flag poked. The address must be
 /// writable title data.
 #[cfg(all(windows, feature = "diagnostics"))]
