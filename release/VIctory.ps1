@@ -2,6 +2,10 @@
 # Settings live in victory.ini beside this file; every run writes logs\run-<time>.log and settings-<time>.txt.
 param([switch]$NoGui, [switch]$Warm)
 $ErrorActionPreference = 'Stop'
+# The .cmd starts PowerShell in a visible console with -NoExit, so that if anything fails before the
+# window opens the error stays on screen. Once this script runs, hide that console.
+Add-Type -Namespace VIctoryLauncher -Name Con -MemberDefinition '[DllImport("kernel32.dll")] public static extern System.IntPtr GetConsoleWindow(); [DllImport("user32.dll")] public static extern bool ShowWindow(System.IntPtr h, int c);'
+if (-not $NoGui -and -not $Warm) { [void][VIctoryLauncher.Con]::ShowWindow([VIctoryLauncher.Con]::GetConsoleWindow(), 0) }
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 $Root = $PSScriptRoot
 $Exe = Join-Path $Root 'victory.exe'
@@ -286,13 +290,21 @@ function Import-Save {
         Expand-Archive -LiteralPath $d.FileName -DestinationPath $tmp
         $dirs = @(Get-ChildItem -LiteralPath $tmp -Directory -Recurse | Where-Object Name -match '^(SARC\d+|Player)~')
         if (-not $dirs.Count) { Show-Msg 'No save slots found in that zip (expected SARC...~ or Player~ folders). Nothing was imported.' 'OK' 'Error' | Out-Null; return }
+        # Replace the whole save, never merge: leftover SARC folders (or .bak copies) beside the imported
+        # ones make the game reject the slot. The previous save goes to data\save-backup-<time>, outside
+        # the folders the game reads; so does its storage folder when the zip brings one.
+        $backup = Join-Path $Root "data\save-backup-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
+        if (Test-Path -LiteralPath $slot) { New-Item -ItemType Directory -Force $backup | Out-Null; Move-Item -LiteralPath $slot (Join-Path $backup 'slot') }
         New-Item -ItemType Directory -Force $slot | Out-Null
-        foreach ($x in $dirs) {
-            $to = Join-Path $slot $x.Name
-            if (Test-Path -LiteralPath $to) { Move-Item -LiteralPath $to "$to.bak-$(Get-Date -Format 'yyyyMMdd-HHmmss')" }
-            Copy-Item -LiteralPath $x.FullName $to -Recurse
+        foreach ($x in $dirs) { Copy-Item -LiteralPath $x.FullName (Join-Path $slot $x.Name) -Recurse }
+        $storage = @(Get-ChildItem -LiteralPath $tmp -Directory -Recurse | Where-Object Name -eq 'storage') | Select-Object -First 1
+        if ($storage) {
+            $to = Join-Path $Root "data\$TitleId\storage"
+            if (Test-Path -LiteralPath $to) { New-Item -ItemType Directory -Force $backup | Out-Null; Move-Item -LiteralPath $to (Join-Path $backup 'storage') }
+            Copy-Item -LiteralPath $storage.FullName $to -Recurse
         }
-        Show-Msg "Imported $($dirs.Count) save slot(s). Older copies were kept as .bak." | Out-Null
+        $kept = if (Test-Path -LiteralPath $backup) { "`nThe previous save was moved to $backup." } else { '' }
+        Show-Msg "Imported $($dirs.Count) save folder(s)$(if ($storage) { ' and storage' }).$kept" | Out-Null
     } catch { Show-Msg "Import failed: $($_.Exception.Message)" 'OK' 'Error' | Out-Null }
     finally { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue } }
 }
@@ -397,8 +409,14 @@ $f.Add_FormClosing({ try { Read-Form; Save-Settings $s } catch { } })
 Show-Tier
 # Tall enough for every row and the buttons (the list of options grew past the old fixed height).
 $f.ClientSize = New-Object Drawing.Size($f.ClientSize.Width, ($y + 32 + 16))
+# Small or scaled screens: never taller than the screen (it scrolls instead), and on screen.
+$work = [Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+if ($f.Height -gt $work.Height) { $f.AutoScroll = $true; $f.Height = $work.Height; $f.Width += 20 }
+$f.StartPosition = 'Manual'
+$f.Location = New-Object Drawing.Point(($work.X + [math]::Max(0, ($work.Width - $f.Width) / 2)), ($work.Y + [math]::Max(0, ($work.Height - $f.Height) / 2)))
 [void]$f.ShowDialog()
+[Environment]::Exit(0)   # also ends the -NoExit console the .cmd opened
 } catch {
     [void][Windows.Forms.MessageBox]::Show("The launcher hit an error:`n`n$($_.Exception.Message)`n`n$($_.InvocationInfo.PositionMessage)", 'VIctory', 'OK', 'Error')
-    exit 1
+    [Environment]::Exit(1)
 }
