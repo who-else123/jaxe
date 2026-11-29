@@ -266,6 +266,18 @@ pub(crate) fn available_commit_bytes() -> Option<u64> {
 
 const EMERGENCY_COMMIT_BYTES: u64 = 2560 << 20;
 const ELEVATED_COMMIT_BYTES: u64 = 3584 << 20;
+/// Below this much free commit a reclaim is wanted even right after one that
+/// gave nothing back.
+const FLOOR_COMMIT_BYTES: u64 = 1024 << 20;
+/// A commit reclaim that gave back less than this was for nothing.
+const FUTILE_RECLAIM_BYTES: u64 = 128 << 20;
+/// For this long after a futile one, low commit alone (above the floor) is
+/// only elevated pressure. Without it a PC whose commit settles near
+/// `EMERGENCY_COMMIT_BYTES` (32 GB RAM, small page file) trimmed every pool
+/// to nothing every 250 ms, got ~5-50 MB back each time and recorded lists
+/// on one thread: minutes at 8 fps instead of 30.
+const FUTILE_BACKOFF_MS: u64 = 10_000;
+static FUTILE_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 
 static IN_EMERGENCY: AtomicBool = AtomicBool::new(false);
 static CACHED_COMMIT_BYTES: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -317,7 +329,18 @@ pub(crate) fn current_pressure_level() -> u8 {
         return 2;
     }
     let (commit, shared_pct) = sample_pressure(false);
-    classify_pressure(commit, 100, u64::from(shared_pct))
+    let futile = now_ms() < FUTILE_UNTIL_MS.load(Ordering::Relaxed);
+    soften_futile(classify_pressure(commit, 100, u64::from(shared_pct)), commit, shared_pct, futile)
+}
+
+/// `level` lowered to elevated when only commit (not shared GPU memory, not
+/// the floor) makes it an emergency and reclaiming has just proved futile.
+fn soften_futile(level: u8, commit_bytes: u64, shared_pct: u32, futile: bool) -> u8 {
+    if level >= 2 && futile && commit_bytes >= FLOOR_COMMIT_BYTES && shared_pct < 88 {
+        1
+    } else {
+        level
+    }
 }
 
 pub(crate) fn emergency_pressure() -> bool {
@@ -3187,6 +3210,14 @@ impl Drop for Deferred {
     fn drop(&mut self) {
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
+        // What still holds a clone of an upload buffer goes first, or
+        // `give_uploads` sees two references and never pools it (fields drop
+        // only after this returns; every `Step::Fill` holds one). Issue #13.
+        self.closed_front = None;
+        self.copies.clear();
+        self.kept.clear();
+        self.backs.clear();
+        self.texture_backs.clear();
         let uploads = std::mem::take(&mut self.uploads);
         let mut reusable = Vec::new();
         for u in uploads {
@@ -5089,6 +5120,12 @@ impl Host {
         }
         let (commit_after, shared_pct) = sample_pressure(true);
         let commit_after_mb = if commit_after == u64::MAX { 0 } else { commit_after >> 20 };
+        if !force_settle && commit_after_mb.saturating_sub(commit_before_mb) < FUTILE_RECLAIM_BYTES >> 20 {
+            let was = FUTILE_UNTIL_MS.swap(now + FUTILE_BACKOFF_MS, Ordering::Relaxed);
+            if was <= now {
+                tracing::info!(commit_after_mb, "commit reclaim gave nothing back: low commit alone is no emergency for 10 s");
+            }
+        }
         tracing::warn!(
             reason,
             force_settle,
@@ -13375,6 +13412,12 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(super::classify_pressure(8 * gib, 100, 82), 1);
         assert_eq!(super::classify_pressure(2 * gib, 8 * gib, 4 * gib), 2);
         assert_eq!(super::classify_pressure(8 * gib, 100, 90), 2);
+        // Futile reclaim: commit-only emergency above the floor is elevated.
+        assert_eq!(super::soften_futile(2, 2 * gib, 30, true), 1);
+        assert_eq!(super::soften_futile(2, 2 * gib, 30, false), 2);
+        assert_eq!(super::soften_futile(2, gib / 2, 30, true), 2);
+        assert_eq!(super::soften_futile(2, 2 * gib, 90, true), 2);
+        assert_eq!(super::soften_futile(0, 8 * gib, 0, true), 0);
     }
 
     #[test]

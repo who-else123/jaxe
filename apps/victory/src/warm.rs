@@ -87,7 +87,12 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         bad.len(),
         all.len()
     );
-    let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
+    // Nothing to do (a new install has no pipeline book yet): not an error,
+    // the launcher runs this before every start.
+    if all.is_empty() {
+        return Ok(());
+    }
+    let state =Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
     let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
     // (Read back by the runs: these are made beside the others, not before.)
     let slow_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(dir.join("slow-pipelines.txt"))?);

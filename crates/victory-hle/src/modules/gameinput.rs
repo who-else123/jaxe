@@ -1366,6 +1366,7 @@ mod host {
         mouse_locked: bool,
         just_locked: bool,
         toggle_was_down: bool,
+        click_was_down: bool,
         anchor: (i32, i32),
         mouse_last_poll: Option<Instant>,
         mouse_look: MouseLook,
@@ -1400,6 +1401,7 @@ mod host {
             self.mouse_look.reset();
             self.mouse_last_poll = None;
             self.toggle_was_down = false;
+            self.click_was_down = false;
             self.mouse_buttons.reset();
         }
     }
@@ -1561,6 +1563,19 @@ mod host {
 
             let in_client =
                 (c_left..c_right).contains(&pos.x) && (c_top..c_bottom).contains(&pos.y);
+            // A left click in the window turns mouse look on, like a PC game
+            // (players never found F2: no session log had a toggle). That
+            // click is swallowed (buttons re-seeded) so it fires nothing; the
+            // look itself starts next poll from the window's centre.
+            let click = key_down(0x01);
+            if click && !self.click_was_down && !self.mouse_locked && in_client {
+                self.set_mouse_locked(true, Some(hwnd));
+                self.just_locked = true;
+                self.mouse_look.reset();
+                self.mouse_buttons.reset();
+                tracing::info!("mouse look locked (click in window)");
+            }
+            self.click_was_down = click;
             let [lmb, rmb, mmb] = self.mouse_buttons.update(
                 [key_down(0x01), key_down(0x02), key_down(0x04)],
                 self.mouse_locked || in_client,
