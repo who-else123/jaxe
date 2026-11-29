@@ -183,6 +183,11 @@ function Get-Tier($hw, $s) {
         $e.VICTORY_TEXTURE_MAX = 512; $e.VICTORY_FSR_4K = '0'
         $e.VICTORY_SEND_SPARE_MB = 24; $e.VICTORY_SCRATCH_SPARE_MB = 8; $e.VICTORY_STAGING_MAX_MB = 96
         $e.VICTORY_READ_KEEP_MB = 8; $e.VICTORY_LIST_IDLE_MOST = 128
+        # On Series X the PC upscaler only runs as FSR to 4K, so with it off there is no FSR and no frame gen.
+        if ($console -eq 'series-x' -and $up -ne 'Off') {
+            $e.VICTORY_FIDELITYFX_FRAMEGEN = 0
+            $res = "$cp, native (performance mode turns FSR and frame gen off on Series X)"
+        }
         $res = "$res, performance mode"
     }   # F3 still shows it
     # Advanced switches: KEY=value pairs separated by ';' (values may contain spaces).
