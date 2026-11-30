@@ -3444,15 +3444,23 @@ static RAM_TIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// the user's drive of 2026-11-29 the card stood at 95-97 % of its budget,
 /// every new window went into the PC's memory (1.4 -> 6.4 GB) and the PC
 /// paged: frames of 100-400 ms.
+/// Only on PCs with 20 GiB of RAM or less (`VICTORY_RAM_TIGHT_WINDOWS=1`:
+/// any PC, `0`: none): on bigger ones the working set alone counted as tight
+/// for the whole run (issue #15) and windows crowded textures off the card.
 pub(crate) fn ram_tight() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_RAM_TIGHT_WINDOWS").is_none_or(|v| v != "0"))
-        && RAM_TIGHT.load(Ordering::Relaxed)
+    *ON.get_or_init(|| match std::env::var("VICTORY_RAM_TIGHT_WINDOWS").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => crate::residency::host_ram_bytes().is_some_and(|b| b <= 20 << 30),
+    }) && RAM_TIGHT.load(Ordering::Relaxed)
 }
 
 /// The line (percent of the card's budget) under which a window may go into
-/// the card's memory: `base`, or while [`ram_tight`] one point under the
-/// textures' line.
+/// the card's memory: `base`, or while [`ram_tight`] on a PC with 20 GiB of
+/// RAM or less one point under the textures' line. On bigger PCs the working
+/// set alone counts as "tight" for the whole run (issue #15), and the raised
+/// line let windows crowd new textures off the card.
 fn window_card_line(base: u64) -> u64 {
     if ram_tight() {
         base.max(crate::residency::vram_policy().texture_room_percent.saturating_sub(1).min(96))

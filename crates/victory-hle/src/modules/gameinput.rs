@@ -145,7 +145,7 @@ fn pc_kbm() -> bool {
 }
 
 /// Mouse-look sensitivity multiplier for `VICTORY_KBM_PC=1`
-/// (`VICTORY_MOUSE_SENS`, default `1.0`).
+/// (`VICTORY_MOUSE_SENS`, default `2.0`: players found 1 slow).
 #[cfg(windows)]
 fn mouse_sens() -> f32 {
     static SENS: LazyLock<f32> = LazyLock::new(|| {
@@ -153,7 +153,7 @@ fn mouse_sens() -> f32 {
             .ok()
             .and_then(|s| s.trim().parse::<f32>().ok())
             .filter(|v| v.is_finite() && *v > 0.0)
-            .unwrap_or(1.0)
+            .unwrap_or(2.0)
     });
     *SENS
 }
@@ -528,6 +528,88 @@ struct State {
     pending: Vec<Event>,
     /// Device callbacks running now: token and thread.
     running: Vec<(u64, ThreadId)>,
+    /// PC keyboard and mouse: whether the player is taken to be in a vehicle
+    /// ([`in_car`]), and whether F was down at the last poll.
+    car: (bool, bool),
+}
+
+/// A pad input named in `VICTORY_CAR_AIM` / `VICTORY_CAR_FIRE`: a button
+/// bit, or a trigger (`u32::MAX` left, `u32::MAX - 1` right).
+fn car_input(name: &str, default: u32) -> u32 {
+    match std::env::var(name).unwrap_or_default().trim().to_ascii_uppercase().as_str() {
+        "LB" => LEFT_SHOULDER,
+        "RB" => RIGHT_SHOULDER,
+        "LT" => u32::MAX,
+        "RT" => u32::MAX - 1,
+        "A" => A,
+        "B" => B,
+        "X" => X,
+        "Y" => Y,
+        _ => default,
+    }
+}
+
+fn press(pad: &mut PadState, input: u32) {
+    match input {
+        u32::MAX => pad.left_trigger = 1.0,
+        x if x == u32::MAX - 1 => pad.right_trigger = 1.0,
+        bit => pad.buttons |= bit,
+    }
+}
+
+/// When the mouse wheel last turned (ms since `START`, plus one), from the
+/// window's `WM_MOUSEWHEEL` ([`wheel_turned`]).
+static WHEEL_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// How long the weapon wheel stays open after the last notch.
+const WHEEL_OPEN_MS: u64 = 700;
+
+/// The mouse wheel turned in the game window: the weapon wheel (LB) opens
+/// and stays open while it turns; the mouse picks, and it closes on its own.
+pub(crate) fn wheel_turned() {
+    WHEEL_AT.store(START.elapsed().as_millis() as u64 + 1, Ordering::Relaxed);
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn wheel_open() -> bool {
+    let at = WHEEL_AT.load(Ordering::Relaxed);
+    at != 0 && (START.elapsed().as_millis() as u64 + 1).saturating_sub(at) < WHEEL_OPEN_MS
+}
+
+/// PC keyboard and mouse in a vehicle (`VICTORY_KBM_PC=1`). Nothing tells us
+/// whether the player sits in one, so F (enter / exit) flips it. In a
+/// vehicle W and S are gas and brake / reverse (RT, LT) besides the stick;
+/// the right mouse button held aims (`VICTORY_CAR_AIM`, default RB: LB is
+/// the weapon wheel), and the left one fires while aiming
+/// (`VICTORY_CAR_FIRE`, default RT). Returns the pad and the new `car` state.
+fn in_car(keys: &[KeyState], mouse: PadState, car: (bool, bool)) -> (PadState, PadState, (bool, bool)) {
+    in_car_with(keys, mouse, car, car_input("VICTORY_CAR_AIM", RIGHT_SHOULDER), car_input("VICTORY_CAR_FIRE", u32::MAX - 1))
+}
+
+fn in_car_with(
+    keys: &[KeyState],
+    mouse: PadState,
+    car: (bool, bool),
+    aim_with: u32,
+    fire_with: u32,
+) -> (PadState, PadState, (bool, bool)) {
+    let down = |vk: u8| keys.iter().any(|k| k.virtual_key == vk);
+    let f = down(b'F');
+    let inside = if f && !car.1 { !car.0 } else { car.0 };
+    let mut pad = fallback(keys);
+    let mut mouse = mouse;
+    if inside {
+        let (aim, fire) = (mouse.left_trigger > 0.0, mouse.right_trigger > 0.0);
+        pad.right_trigger = if down(b'W') { 1.0 } else { 0.0 };
+        pad.left_trigger = if down(b'S') { 1.0 } else { 0.0 };
+        (mouse.left_trigger, mouse.right_trigger) = (0.0, 0.0);
+        if aim {
+            press(&mut mouse, aim_with);
+            if fire {
+                press(&mut mouse, fire_with);
+            }
+        }
+    }
+    (pad, mouse, (inside, f))
 }
 
 pub struct Hub {
@@ -575,6 +657,7 @@ impl Hub {
                 callbacks: Vec::new(),
                 pending: Vec::new(),
                 running: Vec::new(),
+                car: (false, false),
             }),
             returned: Condvar::new(),
         }));
@@ -667,7 +750,16 @@ impl State {
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
-        let stand_in = merged(fallback(&keys), mouse);
+        let stand_in = if pc_kbm() {
+            let (pad, mouse, car) = in_car(&keys, mouse, self.car);
+            if car.0 != self.car.0 {
+                tracing::info!(in_vehicle = car.0, "keyboard: F, vehicle keys {}", if car.0 { "on" } else { "off" });
+            }
+            self.car = car;
+            merged(pad, mouse)
+        } else {
+            merged(fallback(&keys), mouse)
+        };
         if one_pad {
             let pad = pads.into_iter().flatten().fold(stand_in, merged);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
@@ -1594,6 +1686,9 @@ mod host {
             if mmb {
                 pad.buttons |= RIGHT_STICK; // MMB: Look behind / Special (R3)
             }
+            if wheel_open() {
+                pad.buttons |= LEFT_SHOULDER; // Mouse wheel: weapon wheel (LB) held open
+            }
             pad
         }
     }
@@ -2115,6 +2210,34 @@ mod tests {
         rumble(&hub.devices[FALLBACK], &[1.0; 4]);
         rumble(device, std::ptr::null());
         assert_eq!(host.lock().unwrap().rumble, [(2, 32767, 65535), (2, 0, 0)]);
+    }
+
+    #[test]
+    fn f_flips_vehicle_keys() {
+        let mouse = |aim: bool, fire: bool| PadState {
+            left_trigger: if aim { 1.0 } else { 0.0 },
+            right_trigger: if fire { 1.0 } else { 0.0 },
+            ..Default::default()
+        };
+        // On foot: W is the stick only; mouse buttons stay triggers.
+        let (pad, m, car) = in_car(&[key(b'W')], mouse(true, true), (false, false));
+        assert_eq!((pad.right_trigger, pad.left_y, m.left_trigger, car), (0.0, 1.0, 1.0, (false, false)));
+        // F pressed: in; held F does not flip back.
+        let (_, _, car) = in_car(&[key(b'F')], mouse(false, false), car);
+        assert_eq!(car, (true, true));
+        let (_, _, car) = in_car(&[key(b'F')], mouse(false, false), car);
+        assert_eq!(car, (true, true));
+        // In: W gas, S brake; right button held aims (RB), left fires (RT) only while aiming.
+        let go = |k: &[KeyState], m, c| in_car_with(k, m, c, RIGHT_SHOULDER, u32::MAX - 1);
+        let (pad, m, car) = go(&[key(b'W')], mouse(false, true), car);
+        assert_eq!((pad.right_trigger, pad.left_trigger, m.right_trigger, m.buttons), (1.0, 0.0, 0.0, 0));
+        let (pad, m, car) = go(&[key(b'S')], mouse(true, false), car);
+        assert_eq!((pad.left_trigger, m.left_trigger, m.right_trigger, m.buttons), (1.0, 0.0, 0.0, RIGHT_SHOULDER));
+        let (_, m, car) = go(&[], mouse(true, true), car);
+        assert_eq!((m.right_trigger, m.buttons), (1.0, RIGHT_SHOULDER));
+        // F again: out.
+        let (_, _, car) = go(&[key(b'F')], mouse(false, false), car);
+        assert_eq!(car.0, false);
     }
 
     #[test]

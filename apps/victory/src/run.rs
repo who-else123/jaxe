@@ -208,6 +208,7 @@ pub fn run(
     drop(original);
     victory_hle::runtime::set_main_image(image.base());
     victory_hle::runtime::set_image_path(image.base(), exe);
+    load_ultrawide_mod();
     println!(
         "mapped at      {:#x} (preferred {:#x})",
         image.base(),
@@ -767,4 +768,34 @@ mod cpu_check_tests {
 #[cfg(not(windows))]
 pub fn run(_: &Path, _: Unimplemented, _: bool, _: bool, _: Console) -> Result<()> {
     anyhow::bail!("running titles requires Windows")
+}
+
+/// `VICTORY_ULTRAWIDE_DLL`: the community ultrawide mod (VI-Ultrawide), loaded
+/// here and not as a `dxgi.dll` beside the exe. Its patcher takes the first
+/// large program image it finds for the game and gives up when it is not: as a
+/// `dxgi.dll` it starts before the game is mapped and finds the AMD driver's
+/// DLL (141 MB) instead. Loaded now, with the game mapped and none of its code
+/// run, it finds the game; the wait gives its patcher thread time to finish
+/// before the title starts. Its own lines (`uw: ...`) go to the console.
+fn load_ultrawide_mod() {
+    let Some(path) = std::env::var_os("VICTORY_ULTRAWIDE_DLL").filter(|p| !p.is_empty()) else {
+        return;
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let wide: Vec<u16> = std::path::Path::new(&path).as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: a NUL-terminated path; the module stays loaded for the run.
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn LoadLibraryW(name: *const u16) -> *mut std::ffi::c_void;
+        }
+        let module = unsafe { LoadLibraryW(wide.as_ptr()) };
+        if module.is_null() {
+            tracing::warn!(path = %std::path::Path::new(&path).display(), error = %std::io::Error::last_os_error(), "ultrawide mod did not load");
+            return;
+        }
+        tracing::info!(path = %std::path::Path::new(&path).display(), "ultrawide mod loaded");
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+    }
 }

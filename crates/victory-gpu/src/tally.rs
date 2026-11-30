@@ -29,6 +29,21 @@ fn add(at: &'static std::panic::Location<'static>, bytes: u64, sign: i64) {
     }
 }
 
+static FRESH: Mutex<Option<HashMap<&'static std::panic::Location<'static>, (u64, u64)>>> = Mutex::new(None);
+
+/// Buffers made since the last call, by line, the most bytes first: what
+/// allocation hitches come from.
+pub(crate) fn top_fresh(n: usize) -> String {
+    let taken = FRESH.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let mut v: Vec<_> = taken.into_iter().flatten().map(|(at, (b, c))| (b, c, at)).collect();
+    v.sort_by_key(|x| std::cmp::Reverse(x.0));
+    v.iter()
+        .take(n)
+        .map(|(b, c, at)| format!("{}:{} {} MiB ({c})", at.file().rsplit(['/', '\\']).next().unwrap_or(""), at.line(), b >> 20))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 static USED: Mutex<Option<HashMap<&'static std::panic::Location<'static>, (u64, u64)>>> = Mutex::new(None);
 
 /// `bytes` of list scratch asked for at `at`.
@@ -113,6 +128,11 @@ pub(crate) fn made(buffer: &ID3D12Resource, bytes: u64, at: &'static std::panic:
     const KEY: GUID = GUID::from_u128(0x2b7d_51c4_8e0a_4f3b_9c61_0d5e_a4f7_13c9);
     let tag = Box::into_raw(Box::new(Tag { methods: &METHODS.0, references: AtomicU32::new(1), at, bytes }));
     add(at, bytes, 1);
+    {
+        let mut f = FRESH.lock().unwrap_or_else(|e| e.into_inner());
+        let e = f.get_or_insert_with(HashMap::new).entry(at).or_insert((0, 0));
+        (e.0, e.1) = (e.0 + bytes, e.1 + 1);
+    }
     // SAFETY: a COM object of ours with one reference, dropped at the end;
     // the buffer takes its own.
     unsafe {

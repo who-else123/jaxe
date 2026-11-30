@@ -858,8 +858,13 @@ fn sweep() {
     });
     let host_pressure = crate::residency::refresh() || shared_pressure;
     if host_pressure {
-        trim_spare_chunks();
-        trim_upload_pool(0);
+        // Not to zero: what in-flight lists use comes back next frame, and
+        // making it anew was ~330 committed buffers a second for as long as
+        // pressure held (run tally-fresh: it latched at 2.3 GB physical
+        // free, 15 GB commit free, and never cleared). The emergency
+        // reclaim and critical commit still free all.
+        trim_spare_chunks_to(if crate::residency::critical_commit() { 0 } else { WARM_SPARE });
+        trim_upload_pool(upload_pool_budget());
         trim_preludes();
         send::trim();
         card_steps::trim();
@@ -906,6 +911,7 @@ fn sweep() {
         if crate::tally::on() {
             tracing::info!("shared memory by line: {}", crate::tally::top(12));
             tracing::info!("list scratch since last line, by line: {}", crate::tally::top_used(10));
+            tracing::info!("buffers made since last line, by line: {}", crate::tally::top_fresh(12));
         }
     }
     let incremental = sweep_async() && !host_pressure;
@@ -1565,7 +1571,7 @@ fn create() -> windows::core::Result<Host> {
                 tracing::warn!(
                     adapter = adapter_name,
                     vendor = format_args!("{:#06x}", desc.VendorId),
-                    "non-AMD GPU detected: RAZDA4A XEN is built for AMD RDNA GPUs; \
+                    "non-AMD GPU detected: VIctory AMD is built for AMD RDNA GPUs; \
                      NVIDIA/Intel adapters may experience black screens or pre-scene crashes"
                 );
             }
@@ -2722,15 +2728,23 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     drop(freed);
 }
 
-/// Releases cached scratch chunks when the system is short of memory.
-fn trim_spare_chunks() {
+/// Scratch chunks kept under host pressure ([`sweep`]).
+const WARM_SPARE: u64 = 128 << 20;
+
+/// Releases cached scratch chunks, oldest first, down to `keep` bytes, when
+/// the system is short of memory.
+fn trim_spare_chunks_to(keep: u64) {
     let freed: Vec<(Chunk, u64)> = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        if spare.kept.is_empty() {
+        let mut n = 0;
+        while n < spare.kept.len() && spare.bytes > keep {
+            spare.bytes -= spare.kept[n].1;
+            n += 1;
+        }
+        if n == 0 {
             return;
         }
-        spare.bytes = 0;
-        std::mem::take(&mut spare.kept)
+        spare.kept.drain(..n).collect()
     };
     let count = freed.len() as u64;
     let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
@@ -3033,9 +3047,9 @@ struct UploadPool {
 static UPLOAD_POOL: Mutex<UploadPool> = Mutex::new(UploadPool { kept: Vec::new(), bytes: 0 });
 
 fn upload_pool_budget() -> u64 {
-    if crate::residency::critical_commit() || crate::residency::pressured() {
+    if crate::residency::critical_commit() {
         0
-    } else if crate::residency::limited_host_ram() {
+    } else if crate::residency::limited_host_ram() || crate::residency::pressured() {
         64 << 20
     } else {
         128 << 20
@@ -3051,6 +3065,7 @@ fn upload_alloc_size(size: u64) -> u64 {
     }
 }
 
+#[track_caller]
 fn take_upload(host: &Host, size: u64, shared: bool) -> Option<(ID3D12Resource, *mut u8, u64)> {
     let max_fit = size.saturating_mul(2).max(256 << 10);
     {
@@ -5094,7 +5109,7 @@ impl Host {
         let drained = crate::list::drain_idle();
         crate::list::thin::trim_backs(0);
         trim_preludes_to(0);
-        trim_spare_chunks();
+        trim_spare_chunks_to(0);
         trim_batch_buffers();
         trim_upload_pool(0);
         send::trim();
@@ -11350,9 +11365,9 @@ impl Meter {
         }
         let Some(caption) = &self.caption else { return };
         let text = if crate::framegen::active() {
-            format!(" | RAZDA4A XEN {fps:.0} native / {:.0} FG {ms:.1} ms/frame {draws:.0} draws/frame", fps * 2.0)
+            format!(" | VIctory {fps:.0} native / {:.0} FG {ms:.1} ms/frame {draws:.0} draws/frame", fps * 2.0)
         } else {
-            format!(" | RAZDA4A XEN {fps:.0} native {ms:.1} ms/frame {draws:.0} draws/frame")
+            format!(" | VIctory {fps:.0} native {ms:.1} ms/frame {draws:.0} draws/frame")
         };
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
@@ -12078,7 +12093,9 @@ impl Host {
     /// A buffer in the card's own memory that the CPU maps, shaders read and
     /// (with `written`) may write. The CPU should only write it: a read of the
     /// mapping crosses the bus a few bytes at a time.
+    #[track_caller]
     pub(crate) fn mapped_card_buffer(&self, size: u64, written: bool) -> Option<(ID3D12Resource, *mut u8)> {
+        let at = std::panic::Location::caller();
         if !self.mapped_card_memory() {
             return None;
         }
@@ -12129,7 +12146,13 @@ impl Host {
                 })
         };
         match made {
-            Ok(()) => Some((buffer?, data.cast())),
+            Ok(()) => {
+                let buffer = buffer?;
+                if crate::tally::on() {
+                    crate::tally::made(&buffer, size, at);
+                }
+                Some((buffer, data.cast()))
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "no buffer in card memory the CPU maps");
                 None
@@ -12424,7 +12447,7 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
                 return CreateWindowExW(
                     WINDOW_EX_STYLE(0),
                     CLASS,
-                    w!("RAZDA4A XEN"),
+                    w!("VIctory"),
                     WS_POPUP | WS_VISIBLE,
                     0,
                     0,
@@ -12447,7 +12470,7 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
-            w!("RAZDA4A XEN"),
+            w!("VIctory"),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,

@@ -463,7 +463,12 @@ pub(crate) fn compute_vram_policy(
             } else {
                 2560
             },
-            card_windows_percent: if tight_host_ram { 82 } else { 89 },
+            // At 89 % (and 95 % while RAM counted as tight) the windows filled the card and new
+            // textures were refused: on an RX 9070 XT / 32 GB, beach save, 8,300-8,600 textures
+            // left empty and 6.7-8.5 M uploads refused in 150 s; at 70 % with the RAM-tight raise
+            // off, none, fps the same (29.3-29.5 vs 28.5-29.7), VRAM 11.4 -> 10.7 GB. Players on
+            // 16 GB cards saw it as flickering/black vegetation.
+            card_windows_percent: if tight_host_ram { 82 } else { 70 },
             windows_bar_mb: if series_s { 4096 } else { 3072 },
             windows_bar_percent: if tight_host_ram { 85 } else { 90 },
             pool_reclaim_percent: if tight_host_ram { 86 } else { 92 },

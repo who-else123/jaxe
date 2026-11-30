@@ -330,6 +330,10 @@ extern "system" fn window_proc(
         toggle_borderless(hwnd);
         return 0;
     }
+    // Mouse wheel: the weapon wheel (keyboard and mouse).
+    if message == 0x020A {
+        super::gameinput::wheel_turned();
+    }
     // Auto-hide the Windows cursor inside the game window's client area while
     // PC mouse-look lock (`~` / `F2`) is active, and restore it immediately
     // when unlocked (`~` / `F2` / `Esc` / `P`).
